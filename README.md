@@ -1,12 +1,87 @@
-# 笔迹脉搏 · Handwriting Pulse
+# 笔迹脉搏使用手册
 
-笔迹脉搏是一张面向大学数学（高等数学、线性代数、概率统计）的安卓智能草稿纸。学生可粘贴题目或拍照/选图调用商用多模态大模型识别题目并自动预解**动态解题图谱与易错点检测 Logits**；在手写演算过程中，端侧双流神经网络与 14 维因果状态机联合评估书写动力学与图谱步进对齐度，主动保护「深度心算」并针对真正卡壳或歧路触发温和引导；单题完成后，端侧个性化学习智能体自动更新过程性知识追踪（Process-BKT）与书写习惯数字孪生。
+笔迹脉搏是一张安卓数学草稿纸，你可以填入题目、在屏幕上手写演算，卡住时获得分步提示，写完后回看并导出本次记录。
 
-> 配套开发与架构文档：[前后端完整开发需求文档 (Dev PRD)](docs/FULLSTACK_DEV_REQUIREMENTS.md) · [个性化学习智能体技术说明书](docs/LEARNING_AGENT_SPEC.md)
+![](https://img.shields.io/badge/%E2%80%A2%20%E2%80%A2%20%E2%80%A2-174C3E?style=flat-square) **安卓数学草稿纸**
 
-## 在安卓真机上运行
+- [第一次使用](#第一次使用)
+- [功能指南](#功能指南)
+- [交互设计预览](#交互设计预览)
+- [本地运行与构建](#本地运行与构建)
+- [技术说明](#技术说明)
 
-电脑准备 Node.js 24.x（至少 24.3.0）与 npm，安卓手机或平板安装与 Expo SDK 58 匹配的 Expo Go。设备连接同一个可互访的 Wi-Fi。从仓库根目录启动本地开发服务，用 Expo Go 扫描终端二维码。[下载兼容的 Expo Go](https://expo.dev/go?sdkVersion=58&platform=android&device=true)
+## 第一次使用
+
+以 **解方程 x² − 5x + 6 = 0** 为例。打开 App 就会进入空白画布。
+
+**添加题干 → 手写演算 → 查看分级提示 → 回看记录**
+
+**直接开始写**可以跳过第 1 步。打开 App 后，在空白画布上选「笔」即可书写。
+
+1. ![](https://img.shields.io/badge/%E2%80%A2-224F78?style=flat-square) **添加题干。** 点顶部「题干」，在「题干与解题图谱」中输入或粘贴例题，点「完成」。返回画布后，顶部入口会变成「查看题干」。
+2. ![](https://img.shields.io/badge/%E2%80%A2-174C3E?style=flat-square) **手写演算。** 在画布上写下方程，试着把左边拆成两个一次因式。写错时可用「橡皮」擦一部分，或点「撤销」回退一步。
+3. ![](https://img.shields.io/badge/%E2%80%A2-8A5100?style=flat-square) **查看分级提示。** 点画布右上角「我卡住了」，再选「定理 / 思路卡壳」。画布下方会出现 L1 提示卡。等内容加载后，点「再提示一点」可逐步看到更具体的思路，最多到 L3。例题可以离线练习，离线提示可能会给通用思路。
+4. ![](https://img.shields.io/badge/%E2%80%A2-155963?style=flat-square) **回看记录。** 点顶部「历史」。在「本次书写历史」里，可以看到刚才求助的时间和事件类型，主动求助会记为「状态机阻滞」。点「返回画布」继续演算，或用底部「导出」保存这次记录。
+
+## 功能指南
+
+### 手写草稿
+
+- 用「笔」书写，用「橡皮」擦除。题干可以留空。
+- 「撤销」按操作逐步回退，擦除也可以撤销。「重做」依次恢复已撤销的操作。撤销后开始新的笔画，会舍弃原有的重做记录。
+- 底部「清空」需要确认。它会删除画布笔迹和撤销、重做记录，收起当前提示，并重置本次认知状态和微标注。**清空后不能撤销，已保存的题干和本次卡壳事件仍会保留。**
+
+### 题干与拍照识题
+
+点顶部「题干」或「查看题干」。可以输入或粘贴自己的题目，也可以点编辑器内的预设示例，体验随 App 内置的离线解题图谱。编辑器里的「清空」只清除正在编辑的文字，点「完成」才会保存，点「取消」则保留之前的题干。
+
+配置兼容的视觉模型（VLM）后，Expo Go、开发构建和独立 APK 都能识题。未配置视觉模型时，开发构建和独立 APK 可使用本机 ML Kit。识题步骤如下：
+
+1. 点「拍照识题」或「相册识题」，按系统提示授予相机或照片权限。
+2. 拍摄或选择图片后，在裁剪界面框出题目区域。取消拍摄、选图或裁剪会保留现有题干。
+3. 识别完成后，文字会追加到编辑框。核对分式、根号、上下标和符号，改好后点「完成」。如果视觉识别失败且编辑器保留了裁剪图，可点「用原裁剪图重识」。
+
+视觉识题会把裁剪后的图片发给配置的模型服务。使用本机 ML Kit 时，图片在设备上处理，印刷体文字更适合这一模式。Expo Go 未配置视觉模型时，可以手动填写题干或加载离线示例。
+
+### 分级提示
+
+- **主动求助**时，点画布右上角「我卡住了」，按情况选「定理 / 思路卡壳」或「算式 / 化简受阻」。App 会记录这次求助，并显示一张 L1 提示卡。
+- **自动提示**会在系统检测到停顿后涂改、持续减速或状态机阻滞时出现。触发后，提示卡直接出现在画布下方。自动提示可以从「微轻推 L0」或 L1 开始。
+- **逐层查看**时，L0 可点「展开 L1 思路」，L1 和 L2 可点「再提示一点」。每层内容就绪后约 8 秒自动收起，也可以点「收起」或「我在想，别打扰」。
+- **想安静演算**时，可以点画布右上角「心算勿扰」，标记正在思考。提示卡上显示「当前为离线提示」时，仍可继续查看下一层。
+
+以 **x² − 5x + 6 = 0** 为例，三层提示可以这样逐步展开。这里的文案用于说明层级，实际内容随题目和提示来源而变。
+
+| 层级 | 作用 | 示例 |
+| --- | --- | --- |
+| **L1** | 给一个方向 | 试着用因式分解，把左边写成两个一次因式的乘积。 |
+| **L2** | 建议下一步 | 找两个数，让它们的和等于 −5、积等于 6，再填入 `(x + a)(x + b)`。 |
+| **L3** | 串起推理 | 写成 `(x − 2)(x − 3) = 0` 后，利用乘积为零的条件，分别令两个因式等于零再求解。 |
+
+### 本次复盘与导出
+
+顶部「历史」按最近记录在前的顺序显示本次卡壳事件及时间，并汇总各类型的次数。一次求助或触发对应一条事件，同一张卡片升级提示层级不会新增事件。撤销笔画和清空画布后，已经记录的卡壳事件仍可回看和导出。记录反映书写或求助情况，不能用来判断知识点掌握程度。
+
+1. 点底部「导出」。看到「笔迹已导出」后，可查看应用文档目录中的文件地址、笔数、采样点数与卡壳次数。
+2. 点「另存到手机文件夹」，在安卓目录选择器中选一个文件夹。另存后可用手机的文件应用找到 JSON 副本。
+3. 点「返回画布」继续书写。需要保留这次演算时，请在离开或重新加载 App 前导出。JSON 会包含题干、当前笔迹、卡壳事件及相关会话数据。
+
+## 交互设计预览
+
+`ink-pulse-design.html` 是独立的可点击原型，目前保存在本地工作区。已有该文件的读者可用浏览器打开，用鼠标或触控在点阵纸面上演算。安卓版的操作见[功能指南](#功能指南)。
+
+| 原型界面 | 从哪里进入 | 可以体验什么 |
+| --- | --- | --- |
+| 手写草稿 | 打开设计稿 | 在点阵纸上写、擦、撤销或重做。预填题目和笔迹供演示。 |
+| 题干编辑 | 点草稿页上方的题干卡片 | 修改题目，或点「拍照识题」「相册识题」追加示例文字，模拟 OCR。 |
+| 分级提示 | 点草稿页底部「给我一点提示」 | 查看三层固定文案。桌面侧栏的「模拟停顿后涂改」可演示底部提醒与手动展开。 |
+| 复盘与导出 | 点右上角「复盘」或「导出」 | 看提示事件及查看层级，或下载原型的 JSON 文件。 |
+
+## 本地运行与构建
+
+### 在安卓设备上运行
+
+准备 npm 和仓库支持的 Node.js 版本（22.13+ 的 22.x、24.3+ 的 24.x，或 26 及以上）。安卓手机或平板使用与 **Expo SDK 58** 兼容的 Expo Go。让设备和电脑连接到同一个可互访的网络。
 
 ```sh
 git clone https://github.com/lazytype666/Handwriting-pulse.git
@@ -16,77 +91,105 @@ npm run typecheck
 npm start
 ```
 
-初次运行无需任何密钥即可体验内置 6 道高数/线代/概率离线解题图谱示例、10 通道端侧手写识别/边图推理与 14 维因果状态机。点「题干」可粘贴自定义题目或选择离线示例，留空也可直接书写、擦除、撤销、重做、清空、查看历史与导出。
+在 Expo Go 中扫描终端显示的二维码。已有仓库可以直接从仓库根目录执行 `npm install` 及后续命令。[Expo Go 下载页](https://expo.dev/go?sdkVersion=58&platform=android&device=true)
 
-## 拍照与相册识别题目（VLM 优先 + 一键原图重识）
+| 运行方式 | 画布、提示、历史和导出 | 拍照与相册识题 | 启动方式 |
+| --- | --- | --- | --- |
+| Expo Go | 支持 | 配置 VLM 后可用 | `npm start` 后扫码 |
+| EAS 开发构建 | 支持 | 可用 VLM 或本机 ML Kit | 安装 `development` APK，连接 `npm run start:dev` 启动的开发服务 |
+| 独立 APK | 支持 | 可用 VLM 或本机 ML Kit | 安装 `preview` APK 后直接打开，离线功能无需连接开发电脑 |
 
-「题干」编辑器提供「拍照识题」和「相册识题」，裁剪选区后将最长边压缩至 `1280px` JPEG 执行识别：
+### 构建安卓 APK
 
-1. **商用 VLM 多模态识题（推荐，Expo Go 直接可用）**：配置统一商用 API 后（见下一节，独立指定 `EXPO_PUBLIC_VLM_MODEL` 或直接复用多模态 `EXPO_PUBLIC_LLM_*`），系统直走 `vlm_only` 高精度公式识题（超时 `15s` + 1 次瞬态重试，不再向 VLM 混入粗糙规则文本干扰判断）。若因网络抖动失败，界面保留原裁剪图并支持一键**「用原裁剪图重识」**，无需重新拍照裁剪。
-2. **本机 ML Kit 降级兜底**：未配置云端 VLM 且运行在包含原生依赖的 Dev Client / 独立 APK 中时，才会调用设备端内置中文 ML Kit OCR 识别印刷体文本（Expo Go 无原生 ML Kit 模块）。
+在已安装依赖的仓库根目录运行。首次使用 EAS 时，用自己的 Expo 账户登录并关联项目，按构建提示配置安卓签名。
 
-识别结果会填入预览区，核对公式、上下标与符号后点「完成」，系统会在后台静默为该题生成专属动态解题图谱与 Logits 检验头。
-
-## 从书写到提示
-
-1. 用「笔」写算式。当触发「停顿涂改」「速度骤降」或 14 维神经状态机认知阻塞门限（如结构边界长停、步骤长期滞后 `graphStepStagnationStall` 或高概率易错歧路）时，底部会弹出分层引导卡片（微卡 `L0` 微轻推 → `L1` 方向点拨 → `L2` 分步提示 → `L3` 主干路线）。
-2. 若在正常数字心算中间短暂停顿，或刚刚跨过关键步骤后的脉冲保护窗口（`stepAdvancePulse`），状态机主动压低惊奇度并抑制弹窗误报。
-3. 打开「历史」可回看本次会话的触发事件、微标注统计与个性化策略权重。
-4. 「撤销」按笔回退，「重做」按原顺序恢复被撤销的笔画；撤销后重新落笔，重做栈清空；点「清空」并确认后清空画布并重置当前题追踪状态，已发生的卡壳历史仍保留。
-5. 「采样诊断」展示近 1 秒真实触点率、点间隔及停顿/涂改/速度阈值滑块。
-
-## 配置商用大模型 API 与智能体后端
-
-将仓库根目录的 [.env.example](.env.example) 复制为 `.env.local`，按需填写后重启 Metro 并重载手机端（留空即使用全离线基线）：
-
-| 环境变量 | 填写内容 | 作用范围 |
-| --- | --- | --- |
-| `EXPO_PUBLIC_LLM_BASE_URL` | 服务商 OpenAI 兼容基础地址（如 DeepSeek / 通义千问 / Gemini 兼容网关） | 商用大模型解题图谱预解、直连教练报告 |
-| `EXPO_PUBLIC_LLM_API_KEY` | 演示用密钥（仅限本地或受控测试构建，生产建议走后端代理） | 商业接口鉴权 |
-| `EXPO_PUBLIC_LLM_MODEL` | 解题推理模型标识（若该模型原生支持视觉，VLM 将自动共用同一端点） | 逐题 `stepLogits` / `pitfallLogits` 生成与提示 |
-| `EXPO_PUBLIC_VLM_MODEL` | （可选）专职视觉识别模型标识（默认复用上面 `BASE_URL` 与 `KEY`，也可 `EXPO_PUBLIC_VLM_BASE_URL` 单独覆盖） | 拍照/相册公式识题 |
-| `EXPO_PUBLIC_EDGE_LLM_URL` | （可选）本地或局域网模型覆盖地址（如 `http://auto:11434` 自动跟随 Metro IP） | 隐私离线本地 Ollama 推理 |
-| `EXPO_PUBLIC_AGENT_BACKEND_URL` | （可选）个性化学习智能体 FastAPI 后端地址 | 跨端遥测归档同步与长期学情教练报告 |
-
-> 说明：Expo 会将 `EXPO_PUBLIC_*` 打入客户端 JS 包中，公开分发的正式版应留空密钥并通过后端代理鉴权（详见 [FULLSTACK_DEV_REQUIREMENTS.md](docs/FULLSTACK_DEV_REQUIREMENTS.md) 第 `BR-03` 节）。
-
-## 导出和查看 JSON（v2.0-annotated）
-
-点「导出」可将当前会话保存至应用文档目录，也可「另存到手机文件夹」。导出除 `strokes` 与 `stallEvents` 外，还包含伴随微标注 `annotations`、降采样三维状态及图谱进度轨迹 `stateTrace`（新增 `anchorGap` 与 `stepProgress`）、过程性压缩遥测 `learningTelemetry`（`agent-telemetry-v1`）与本地数字孪生 `learnerTwin`（`twin-v1`），标记为 `meta.version = "2.0-annotated"`，可用于后端分析与 `ml/` 模型微调验证。
-
-```json
-{
-  "meta": { "exportedAt": "2026-01-01T00:00:04.000Z", "strokeCount": 2, "pointCount": 3, "version": "2.0-annotated" },
-  "strokes": [
-    {
-      "id": 1,
-      "points": [
-        { "x": 44, "y": 96, "t": 1767225600000 },
-        { "x": 58, "y": 96, "t": 1767225600017 }
-      ]
-    },
-    { "id": 2, "tool": "eraser", "points": [{ "x": 58, "y": 96, "t": 1767225600200 }] }
-  ],
-  "stallEvents": []
-}
+```sh
+npm install --global eas-cli
+eas login
+eas whoami
+eas init
 ```
 
-## 端侧神经架构、最新实测与智能体进展
+用于开发调试：
 
-### 1. 已落地的全面升级架构
+```sh
+eas build --platform android --profile development
+```
 
-本分支已完成从“启发规则 + 6 通道小模型”向**图谱闭环神经状态机 + 个性化学习智能体**的升级（Expo Go 保持零新增原生包，纯 TypeScript `Float32Array` 内核开箱即跑）：
+安装构建生成的 APK 后，在仓库根目录启动开发服务：
 
-- **流 1 · 10 通道图关系感知识别器 (`EdgeMathGraphNet`)**：
-  - **Quote ① 空间拓扑重排** (`canonicalizeLineStrokesForNeural` / Python `canonicalize_strokes_xy`)：按分式线上下簇与 `\int`/`\sum` 界限簇进行二维规范排序，解除回头补写造成的纯时间乱序；
-  - **Quote ③ 10 通道编码 + 7 类笔画边关系头**：在 `[dx, dy, cosθ, sinθ, pen, y_rel]` 基础上新增 4 维笔画归一化包络 `[st_cx_rel, st_cy_rel, st_w_norm, st_h_norm]`（491.0K 参数），配合双线性 `StrokeGraphEdgeHead`（17.1K 参数）预测 `NONE / SAME_SYMBOL / RIGHT / ABOVE / BELOW / SUP / SUB` 7 类边关系辅助多笔符号聚簇；
-  - **Quote ② 题谱先验浅融合 + TAMER 语法束搜索**：根据当前题干及解题图谱 `expectedTokens` 施加对数概率先验偏置，并在 Beam Search 中加入括号/上下标未闭合惩罚及收尾修复（`repairBalancedTokens`）；
-  - **Quote ④ 可选 ONNX Coverage 解码加速轨**：训练并导出基于卷积覆盖记忆的 `CoverageMathSeq2SeqDecoder`（`0.65M` 参数）与 [`OnnxEdgeSyntaxAdapter`](src/engine/onnxSyntaxAdapter.ts)，在 Dev Client / Release APK 接入 `onnxruntime-react-native` 即可开启，Expo Go 自动无缝降级回纯 TS INT8 核。
-- **图谱动态 Logits 验证闭环（图二）**：不再依赖固定 4 条易错 `if/else` 规则；由商业大模型随题目动态生成 `steps[].stepLogits` 与 `commonPitfalls[].pitfallLogits`（或由 [`graphLogits.ts`](src/engine/graphLogits.ts) 规整/兜底编译），与 `P_ctc(v)` 边缘后验及 7 类几何角色激活执行连续软概率内积，适用于任意微积分、线代与概率统计新题。
-- **14 维因果状态机闭环（图四）**：`CognitiveStateNet` 动力学流由 10 维扩展至 **14 维**（新增 `anchorGap`、`stepStagnation`、`stepAdvancePulse`、`stepProgress`），状态机引入跨步心算保护盾 `stepJumpShield`、滞后阻力叠加 `stagnationStress` 与停滞接管 `graphStepStagnationStall`，结合 7 维上下文 LinUCB 实现 6 风格 `L0-L3` 路由。
-- **个性化学习智能体端侧闭环 (`src/agent/`)**：在切题与导出时自动调用 `finalizeCurrentSession()`，将过程性压缩指标（`agent-telemetry-v1`，不含任何原始坐标）喂给 `ProcessKnowledgeTracer` 执行连续软观测 **Process-BKT**，维护跨题习惯数字孪生（`inkpulse-learner-twin.json`）并支持「独立后端 → 端侧直连商用 LLM → 本地离线处方」三级教练报告生成。
+```sh
+npm run start:dev
+```
 
-### 2. 目前实测基准与工程状态
+用于独立安装体验：
+
+```sh
+eas build --platform android --profile preview
+```
+
+构建完成后，从构建详情页下载 APK。当前安卓包名为 `app.inkpulse.notebook`，应用版本为 `1.2.0`，安卓版本号为 `3`。更新同包名的应用时继续使用原签名。构建配置见 [eas.json](eas.json)。[Expo 安卓 APK 指南](https://docs.expo.dev/build-reference/apk/)
+
+## 技术说明
+
+<details>
+<summary>配置在线题目提示、视觉识题与可选服务</summary>
+
+将 [.env.example](.env.example) 复制为 `.env.local`，填写下面三项，再重启开发服务并重载 App。全部留空即可体验内置离线提示。
+
+| 环境变量 | 值 |
+| --- | --- |
+| `EXPO_PUBLIC_LLM_BASE_URL` | 兼容 Chat Completions 的服务基址，含服务商要求的版本前缀。App 会追加 `/chat/completions` |
+| `EXPO_PUBLIC_LLM_API_KEY` | 演示服务密钥 |
+| `EXPO_PUBLIC_LLM_MODEL` | 服务商提供的模型标识。支持视觉的模型可兼用于识题 |
+| `EXPO_PUBLIC_VLM_MODEL` | 可选的专用识题模型。可用 `EXPO_PUBLIC_VLM_BASE_URL` 和 `EXPO_PUBLIC_VLM_API_KEY` 覆盖服务基址和密钥 |
+| `EXPO_PUBLIC_EDGE_LLM_URL`、`EXPO_PUBLIC_EDGE_LLM_MODEL` | 可选的本机或局域网模型配置 |
+| `EXPO_PUBLIC_AGENT_BACKEND_URL` | 可选的学习智能体后端地址。详见[前后端开发文档](docs/FULLSTACK_DEV_REQUIREMENTS.md) |
+
+配置完成后，保存自定义题目可能在后台把题干文本发给模型服务，以准备解题步骤。请求在线提示时还可能发送事件摘要、局部识别算式和匹配步骤序号。提示请求不会发送原始笔迹坐标。视觉识题会把裁剪图发给配置的模型服务。本机 ML Kit 路径在设备上处理图片，配置了文本服务时可用识别文本辅助公式修复。在线提示请求超时或配置缺失时可使用离线提示。已匹配的内置解题图谱或缓存思路也可以先行显示。
+
+`EXPO_PUBLIC_*` 会打包进客户端，公开分发的 APK 应省略服务密钥。使用 EAS 做受控在线演示时，可在 Expo 项目的 `preview` 环境中配置限额密钥。仓库中的忽略规则会排除本机 `.env.local`。
+
+</details>
+
+<details>
+<summary>采样诊断与触发条件</summary>
+
+点画布上的「采样诊断」打开详情。诊断显示最近一秒收到的触点数和采样间隔。「实时特征」可查看停顿、涂改、速度比和冷却。详情中的滑块用于调整停顿阈值、速度比例和冷却时长。
+
+- **停顿涂改**可以用这组动作观察。写一行算式，抬笔停顿至少 3 秒，用「橡皮」擦掉其中一段，在停顿结束后 3 秒内切回「笔」，在刚擦的位置落笔重写。
+- **速度骤降**在持续落笔移动时判定。默认比较最近 1 秒书写速度和最近 30 秒内的个人基线，低于基线的 30% 且持续一小段时间才会触发。默认规则冷却为 10 秒，单纯抬笔思考不会触发减速规则。
+
+早期 OPD2506 平板采集测试中，120 Hz 与 60 Hz 模式的自动划线分别收到 115–122、59–62 点/秒。数字描述触点送达速率。实际渲染帧率和进程内存需要单独测量。
+
+</details>
+
+<details>
+<summary>导出格式、端侧引擎与模型状态</summary>
+
+- [笔迹采集](src/capture/)使用 Gesture Handler、Reanimated 和 Worklets 接收触点，由 Skia 绘图。[书写规则](src/stalls/)维护速度滑窗、停顿涂改和冷却。
+- [端侧引擎](src/engine/)把笔迹语义编码、书写状态推断和个性化提示路由接入安卓 App。[内置示例](src/engine/sampleProblems.ts)收录六道带离线图谱的高数、线代和概率题。状态模型的阶段性训练结果来自合成会话，真实书写数据上的微调与评测仍待完成。训练和评测入口见 [模型说明](ml/README.md)。
+- [拍照与相册识题](src/ocr/)使用系统拍照或选图、裁剪和图片缩放。配置 VLM 时优先走视觉识别，否则带原生模块的构建可使用本机中文 ML Kit。
+- [会话导出](src/export/)使用 `2.0-annotated` 格式。JSON 中的 `strokes` 保留当前笔画和擦除操作，`stallEvents` 保留卡壳事件，`annotations` 和 `stateTrace` 保存本次微标注与降采样状态轨迹，`cognitiveSession` 包含题干、引擎会话摘要、`learningTelemetry` 和 `learnerTwin`。触点时间 `t` 和事件时间 `startedAt` 使用 Unix 毫秒。
+
+</details>
+
+<details>
+<summary>真机验收要点</summary>
+
+- 分别验证配置 VLM 的 Expo Go 和使用本机 ML Kit 的 APK。检查权限、裁剪取消、结果追加及视觉识别失败后的原图重识。
+- 断网后触发提示并逐层升级。配置在线服务时，再验证题干关联提示、超时和离线回退。
+- 撤销擦除、重做，再清空画布。比对「历史」和另存的 JSON，确认卡壳事件仍在。
+- 在手机竖屏和平板横竖屏打开题干键盘、提示、历史和导出，确认内容可滚动、操作按钮可触及。
+
+</details>
+
+<details>
+<summary>端侧架构、智能体与阶段性基准</summary>
+
+当前版本的端侧引擎包含 10 通道笔迹编码和 7 类笔画边关系推理、图谱易错点匹配、14 维书写状态机及个性化提示路由。学习智能体将过程性指标用于知识追踪和本地学习画像。可选 ONNX 解码需要在原生构建中接入对应运行时。实现范围与后续工作见[前后端开发文档](docs/FULLSTACK_DEV_REQUIREMENTS.md)和[智能体技术说明](docs/LEARNING_AGENT_SPEC.md)。
+
+以下为项目已有的 RTX 5060 CUDA 与 TypeScript 阶段性评测结果。
 
 | 模块 | 当前状态 | 实测关键指标与说明（RTX 5060 CUDA + Pure-TS 验证） |
 | :--- | --- | :--- |
@@ -95,68 +198,6 @@ npm start
 | **14 维图谱融合 `CognitiveStateNet`** | **已贯通闭环；待真人数据微调** | PyTorch ↔ ORT 误差 `1.43e-06`，PyTorch ↔ Pure-TS 6 分类预测一致 `6/6`（`prob_diff = 0.0000`、`mra_diff = 0.0012`），单窗耗时 **`1.4~1.5 ms`**。注：目前 Stage 3 使用合成标注会话训练，后续需采集真实人类 `2.0-annotated` 数据替换并跑 LOUO-CV |
 | **图谱动态 Logits 与 `src/agent/`** | **端侧核已贯通，UI/后端见 PRD** | 任意自定义新题 `pitfallLogits`、`graphStepStagnationStall`、Process-BKT 与 `offline_heuristic` 教练建议均通过 Node 端到端断言，`npm run typecheck` 零报错 |
 
-### 3. 下一步重点开发需求
+</details>
 
-完整的前后端任务拆解、API 契约与 PostgreSQL DDL 请见 [前后端完整开发需求文档](docs/FULLSTACK_DEV_REQUIREMENTS.md) 与 [智能体架构说明书](docs/LEARNING_AGENT_SPEC.md)：
-
-1. **后端服务开发与部署**：落地 FastAPI + PostgreSQL + Redis 服务，提供商用大模型鉴权代理与 `solution_graph_cache` 云端共享图谱缓存（大幅削减同题 API 开销）、幂等遥测入库、跨周教练记忆检索与匿名标注样本收集。
-2. **移动端智能体 UI 与交互完善**：新增「学情孪生与诊断报告」页面组件（展示 8 大考点掌握度、书写习惯仪表盘与 3 级降级 AI 教练建议），并在实时诊断区展示步骤推进度与锚点缺口。
-3. **真实人类采样数据微调 Stage 3**：收集真实学生多速度、多设备 `2.0-annotated` 会话，通过 `ml/train/evaluate_real_louo.py` 验证并替代合成会话微调 14 维 `CognitiveStateNet`。
-4. **Dev Client / APK ONNX 原生开启**：在独立打包配置中按需启用 `onnxruntime-react-native` 与模型文件下载校验以释放 Coverage 解码精度。
-
-## 如何打包成 APK
-
-项目配置的安卓包名为 `app.inkpulse.notebook`，应用版本为 `1.2.0`，安卓版本号为 `3`。`eas.json` 中的 `development` 配置用于包含设备端原生模块的开发构建，`preview` 配置指定内部安装与 APK 构建。
-
-1. 在已安装依赖的仓库根目录安装 EAS CLI，使用自己的 Expo 账号登录并确认当前账号。
-
-   ```sh
-   npm install --global eas-cli
-   eas login
-   eas whoami
-   ```
-
-2. 首次构建执行 `eas init`，按提示创建或关联自己的 Expo 项目。CLI 会把该项目的标识写入 `app.json`。公开演示包可直接使用离线提示与离线例题图谱；仅限受控演示时，可在 Expo 项目的 **Environment variables → preview** 中设置前述环境变量（EAS 构建服务器不会上传本机 `.env.local`）。
-3. 从仓库根目录提交安卓构建，首次按 EAS 提示创建或选择 Android 签名密钥。之后发布同包名的更新请沿用同一签名。
-
-   ```sh
-   eas build --platform android --profile preview
-   ```
-
-4. 打开终端给出的构建详情链接，等待状态变为 **Finished**，点下载获取 **`.apk` 安装文件**。也可以运行 `eas build:list --platform android` 找回记录。[Expo 首次构建指南](https://docs.expo.dev/build/setup/) · [Expo 安卓 APK 指南](https://docs.expo.dev/build-reference/apk/)
-
-## 验收用例
-
-| 验证内容 | 操作与预期结果 |
-| --- | --- |
-| 题干 VLM 识题与重识 | 配置商用 VLM 变量，点击「题干」→「拍照/相册识题」并裁剪。识别结果填入预览；若因网络失败可点「用原裁剪图重识」而无需重新拍图；全程不混入无用文本报错 |
-| 动态图谱预解与提示 | 粘贴任意大学高数/线代/概率题目点击完成，确认后台预解成功（状态变为「图谱已缓存」）；触发卡壳后 `L0-L3` 提示遵循步骤方向，均不直接泄漏 `sealedFinalAnswer` |
-| 离线图谱与多轨降级 | 清空 API Key 或断网重载后选择 6 道内置样例题或自由做题，确认 10 通道公式编码、图谱 Logits 判别与离线风格提示均可正常工作 |
-| 书写、橡皮与撤销/重做 | 写两笔后用橡皮擦除一部分，点「撤销」恢复本次擦除；再次撤销最后一笔消失；点「重做」恢复；撤销后重新落笔重做栈清空；清空画布同步重置追踪状态 |
-| 心算保护与停滞判定 | 写完一步核心等式后进行短暂心算停顿，确认不会立即误报；连续在同一步长期无进展停笔或触发高概率易错歧路时，状态机正常触发引导 |
-| 诊断、孪生更新与导出 | 查看「采样诊断」滑块生效与「历史」记录；点击「导出」检查生成的 `2.0-annotated` JSON 中同时包含 `annotations`、`stateTrace`、`learningTelemetry` 与 `learnerTwin` |
-| 屏幕适配 | 在手机竖屏、平板横竖屏打开题干键盘、识题结果、诊断、提示、历史、导出，确认布局可滚动、按钮可触及且旋转后可继续书写 |
-
-## 真机性能记录
-
-早期采集版本在 OPD2506 平板（Android 16、Expo Go 58.0.5）上对每个完整一秒窗口逐一统计。120 Hz 自动连续划线 12.790 秒得到 115–122 点/秒；60 Hz 同动作 12.785 秒得到 59–62 点/秒；默认模式真人书写的两条长笔最低分别为 57、53 点/秒。这些数字描述触点送达速率；屏幕刷新率、实际渲染帧率和进程内存需要分别测量。
-
-该平板报告的处理器型号为 MT8799，物理屏幕为 2120 × 3000，Android 内核可见总内存约 7.40 GiB（`MemTotal` 7,762,248 kB）。
-
-| 版本 / 运行方式 | 设备 / Android | 处理器 | 物理内存 | 屏幕分辨率 / 刷新率 | 实际渲染帧率 | 书写后内存 PSS |
-| --- | --- | --- | --- | --- | --- | --- |
-|  |  |  |  |  |  |  |
-
-## 代码与开源组件
-
-- `src/capture/` 使用开源 Gesture Handler、Reanimated 与 Worklets 在 UI 线程接收触点，以单调时钟映射 Unix 毫秒；Skia 绘图随帧刷新，采样与显示分离。
-- `src/stalls/` 提供基础几何/停顿/速度特征滑动窗口与事件分组。
-- `src/engine/` 端侧多源认知与图谱推理引擎：包含 10 通道重采样与 7 类边关系推理（`neuralRuntime.ts`）、空间重排与连续图谱 Logits 评测（`inkSyntaxEncoder.ts` & `graphLogits.ts`）、14 维因果认知状态机与个人运动指纹（`cognitiveState.ts`）、7 维 LinUCB 个性化路由（`personalizedPolicy.ts`）、商用 VLM/LLM 统一接入与动态 Logits 图谱缓存（`problemIngestor.ts` & `solutionCache.ts`）、可选 ONNX 原生适配轨（`onnxSyntaxAdapter.ts`）、端侧提示合成（`edgeHintModel.ts`）与伴随微标注采集（`annotationTracker.ts`）。
-- `src/agent/` 个性化学习智能体端侧模块：过程遥测有界压缩聚合（`sessionAggregator.ts`）、Process-BKT 知识追踪与习惯数字孪生（`processKnowledgeTracer.ts`）以及三级降级教练客户端（`coachClient.ts`）。
-- `src/hints/` 管理防剧透校验 `filterSafeHintText`、提示分层服务与多风格文案路由。
-- `src/ocr/` 集成 `expo-image-picker`、`expo-image-manipulator` 进行裁剪与压缩，优先调用统一商用 VLM API，仅在特定条件下按需回退本机 `rn-mlkit-ocr`。
-- `src/export/` 基于 `expo-file-system` 原子写入 `2.0-annotated` 会话快照与本地持久化存储。
-- `ml/` 提供 PyTorch CUDA 10 通道 `EdgeMathGraphNet` + `StrokeGraphEdgeHead` + `CoverageMathSeq2SeqDecoder` + 14 维 `CognitiveStateNet` 四阶段训练、ONNX 导出（ORT 对齐）与 INT8 TypeScript 量化打包管线。
-- `docs/` 收录 [FULLSTACK_DEV_REQUIREMENTS.md](docs/FULLSTACK_DEV_REQUIREMENTS.md) 与 [LEARNING_AGENT_SPEC.md](docs/LEARNING_AGENT_SPEC.md)。
-
-从 `main` 创建分支，并用中文写明设备、输入动作及验证结果。[贡献指南](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
+[贡献指南](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
