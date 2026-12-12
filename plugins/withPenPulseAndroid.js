@@ -1,6 +1,7 @@
 const {
   withAndroidColors,
   withAndroidManifest,
+  withAndroidStyles,
   withAppBuildGradle,
   withDangerousMod,
   withGradleProperties,
@@ -13,16 +14,18 @@ const PROGUARD_MARKER = '# --- PENPULSE RELEASE KEEP RULES ---';
 const PROGUARD_RULES = `
 ${PROGUARD_MARKER}
 # rn-mlkit-ocr uses Java reflection (Class.forName / getMethod) to load Chinese & Latin ML Kit recognizers.
-# Without these rules, R8 minification strips the reflected classes and crashes offline OCR in Release APKs.
 -keep class com.rnmlkitocr.** { *; }
 -keep class com.google.mlkit.vision.text.** { *; }
 -keep class com.google.mlkit.vision.common.** { *; }
 -keepclassmembers class com.google.mlkit.vision.text.** { *; }
 
-# Keep Skia, Gesture Handler, and Reanimated Worklets JNI entrypoints intact under R8
+# Keep Skia (both 2.x com.reactnative.skia and legacy), Swmansion (Reanimated/Worklets/GestureHandler/common), SafeArea, and Expo Modules JNI/reflection intact
+-keep class com.reactnative.skia.** { *; }
 -keep class com.shopify.reactnative.skia.** { *; }
--keep class com.swmansion.worklets.** { *; }
--keep class com.swmansion.gesturehandler.** { *; }
+-keep class com.swmansion.** { *; }
+-keep class com.th3rdwave.safeareacontext.** { *; }
+-keep class expo.modules.** { *; }
+-keep class com.facebook.react.PackageList { *; }
 -dontwarn com.google.mlkit.**
 `;
 
@@ -47,6 +50,17 @@ if (System.getProperty("os.name").toLowerCase().contains("windows")) {
 }
 `;
 
+const SPLASH_LAYER_XML = `<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+  <item android:drawable="@color/splashscreen_background" />
+  <item
+    android:width="180dp"
+    android:height="180dp"
+    android:gravity="center"
+    android:drawable="@drawable/penpulse_splash_badge" />
+</layer-list>
+`;
+
 function withPenPulseAndroid(config) {
   // 1. AndroidManifest: allow LAN/self-hosted HTTP backend (BYOK/Ollama), disable auto-backup of local API key
   config = withAndroidManifest(config, (cfg) => {
@@ -56,7 +70,6 @@ function withPenPulseAndroid(config) {
       app.$['android:usesCleartextTraffic'] = 'true';
       app.$['android:allowBackup'] = 'false';
     }
-    // Keep permissions clean for production installs
     if (Array.isArray(manifest['uses-permission'])) {
       const hasNetworkState = manifest['uses-permission'].some(
         (item) => item?.$?.['android:name'] === 'android.permission.ACCESS_NETWORK_STATE',
@@ -85,12 +98,30 @@ function withPenPulseAndroid(config) {
     return cfg;
   });
 
-  // 3. Gradle properties: optimize release APK for real Android phones/tablets (ARM64 + ARMv7), enable resource shrinking
+  // 3. Splash screen theme: centered non-stretched PenPulse badge on warm paper background
+  config = withAndroidStyles(config, (cfg) => {
+    const styles = cfg.modResults.resources?.style;
+    if (Array.isArray(styles)) {
+      const splashStyle = styles.find((s) => s?.$?.name === 'Theme.App.SplashScreen');
+      if (splashStyle && Array.isArray(splashStyle.item)) {
+        const bgItem = splashStyle.item.find((it) => it?.$?.name === 'android:windowBackground');
+        if (bgItem) {
+          bgItem._ = '@drawable/penpulse_splash_layer';
+        }
+      }
+    }
+    return cfg;
+  });
+
+  // 4. Gradle properties:
+  //    - Disable R8 minification/resource shrinking in Release APK so JNI/reflection classes in
+  //      Skia 2.x (com.reactnative.skia.*), Worklets, GestureHandler, Expo Modules, and ML Kit are never stripped.
+  //    - Restrict ABIs to physical Android devices (armeabi-v7a, arm64-v8a).
   config = withGradleProperties(config, (cfg) => {
     const updates = {
       reactNativeArchitectures: 'armeabi-v7a,arm64-v8a',
-      'android.enableMinifyInReleaseBuilds': 'true',
-      'android.enableShrinkResourcesInReleaseBuilds': 'true',
+      'android.enableMinifyInReleaseBuilds': 'false',
+      'android.enableShrinkResourcesInReleaseBuilds': 'false',
       'org.gradle.jvmargs': '-Xmx3072m -XX:MaxMetaspaceSize=768m',
     };
     for (const [key, value] of Object.entries(updates)) {
@@ -104,7 +135,7 @@ function withPenPulseAndroid(config) {
     return cfg;
   });
 
-  // 4. App build.gradle: support dedicated Release Keystore via env vars (falls back cleanly to debug keystore when unset)
+  // 5. App build.gradle: support dedicated Release Keystore via env vars + Windows short CMake staging dir
   config = withAppBuildGradle(config, (cfg) => {
     let src = cfg.modResults.contents;
     if (!src.includes(RELEASE_SIGNING_MARKER)) {
@@ -132,7 +163,6 @@ function withPenPulseAndroid(config) {
         /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
         '$1signingConfig signingConfigs.release',
       );
-      // Configure short CMake staging dir + object path hashing directly during :app evaluation on Windows
       src = src.replace(
         /(buildConfigField\s+"String",\s+"REACT_NATIVE_RELEASE_LEVEL"[^\n]*\n)/,
         `$1
@@ -162,7 +192,7 @@ $1`,
     return cfg;
   });
 
-  // 5. Redirect CMake .cxx staging dir on Windows to prevent Ninja 260-char MAX_PATH failures
+  // 6. Redirect CMake .cxx staging dir on Windows to prevent Ninja 260-char MAX_PATH failures
   config = withProjectBuildGradle(config, (cfg) => {
     if (!cfg.modResults.contents.includes(SHORT_CXX_MARKER)) {
       cfg.modResults.contents = cfg.modResults.contents.trimEnd() + '\n' + SHORT_CXX_SNIPPET;
@@ -170,20 +200,27 @@ $1`,
     return cfg;
   });
 
-  // 6. ProGuard keep rules for ML Kit reflection + Skia + Worklets
+  // 7. Write ProGuard keep rules & copy custom PenPulse splash badge drawable
   config = withDangerousMod(config, [
     'android',
     async (cfg) => {
-      const proguardPath = path.join(
-        cfg.modRequest.platformProjectRoot,
-        'app',
-        'proguard-rules.pro',
-      );
+      const platformRoot = cfg.modRequest.platformProjectRoot;
+      const projectRoot = cfg.modRequest.projectRoot;
+
+      const proguardPath = path.join(platformRoot, 'app', 'proguard-rules.pro');
       if (fs.existsSync(proguardPath)) {
         const current = fs.readFileSync(proguardPath, 'utf8');
         if (!current.includes(PROGUARD_MARKER)) {
           fs.writeFileSync(proguardPath, current.trimEnd() + '\n' + PROGUARD_RULES, 'utf8');
         }
+      }
+
+      const splashSrc = path.join(projectRoot, 'assets', 'splash-icon.png');
+      const drawableDir = path.join(platformRoot, 'app', 'src', 'main', 'res', 'drawable');
+      if (fs.existsSync(splashSrc)) {
+        fs.mkdirSync(drawableDir, { recursive: true });
+        fs.copyFileSync(splashSrc, path.join(drawableDir, 'penpulse_splash_badge.png'));
+        fs.writeFileSync(path.join(drawableDir, 'penpulse_splash_layer.xml'), SPLASH_LAYER_XML, 'utf8');
       }
       return cfg;
     },

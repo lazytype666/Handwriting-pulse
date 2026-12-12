@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { StatusBar, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Component, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { Pressable, ScrollView, StatusBar, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -41,11 +41,51 @@ function countTotalAnnotations(counts: Record<AnnotationLabel, number>): number 
   return Object.values(counts).reduce((sum, n) => sum + n, 0);
 }
 
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <SafeAreaView style={styles.crashScreen}>
+          <ScrollView contentContainerStyle={styles.crashCard}>
+            <Text style={styles.crashTitle}>笔迹脉搏遇到运行异常</Text>
+            <Text style={styles.crashDesc}>
+              页面未能正常渲染，你可以点击下方按钮重新加载画布；如多次出现请截图下方摘要以便定位：
+            </Text>
+            <Text selectable style={styles.crashDetail}>
+              {this.state.error.name}: {this.state.error.message}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => this.setState({ error: null })}
+              style={styles.crashBtn}
+            >
+              <Text style={styles.crashBtnText}>重新加载</Text>
+            </Pressable>
+          </ScrollView>
+        </SafeAreaView>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
     <GestureHandlerRootView style={styles.sheet}>
       <SafeAreaProvider>
-        <Workspace />
+        <AppErrorBoundary>
+          <Workspace />
+        </AppErrorBoundary>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
@@ -55,7 +95,10 @@ function Workspace() {
   const { width, height } = useWindowDimensions();
   const canvas = useRef<InkCanvasHandle>(null);
   const fileOperation = useRef(false);
-  const engineRef = useRef<HandwritingPulseEngine>(new HandwritingPulseEngine());
+  const engineRef = useRef<HandwritingPulseEngine>(null as unknown as HandwritingPulseEngine);
+  if (!engineRef.current) {
+    engineRef.current = new HandwritingPulseEngine();
+  }
 
   const [saving, setSaving] = useState(false);
   const [copying, setCopying] = useState(false);
@@ -524,4 +567,31 @@ const styles = StyleSheet.create({
     borderColor: '#ccd8d2',
   },
   tools: { flexDirection: 'row', flexWrap: 'wrap', gap: 3 },
+  crashScreen: { flex: 1, backgroundColor: '#f7faf8', justifyContent: 'center', padding: 20 },
+  crashCard: {
+    backgroundColor: '#ffffff',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#d0dfd8',
+    padding: 18,
+    gap: 10,
+  },
+  crashTitle: { fontSize: 18, fontWeight: '700', color: '#253f35' },
+  crashDesc: { fontSize: 13.5, lineHeight: 20, color: '#455c53' },
+  crashDetail: {
+    fontSize: 12,
+    lineHeight: 18,
+    color: '#8f2f21',
+    backgroundColor: '#fdf2f0',
+    borderRadius: 6,
+    padding: 10,
+  },
+  crashBtn: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#253f35',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 8,
+  },
+  crashBtnText: { color: '#ffffff', fontWeight: '700', fontSize: 14 },
 });

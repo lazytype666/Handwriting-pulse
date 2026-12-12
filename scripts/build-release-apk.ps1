@@ -62,8 +62,10 @@ if (-not (Test-Path $apkSrc)) {
   throw "APK output not found at $apkSrc"
 }
 
+$appJson = Get-Content -Raw -Encoding UTF8 (Join-Path $RepoRoot "app.json") | ConvertFrom-Json
+$appVer = if ($appJson.expo.version) { $appJson.expo.version } else { "1.3.1" }
 $outDir = Split-Path -Parent $RepoRoot
-$apkDest = Join-Path $outDir "笔迹脉搏_PenPulse_v1.3.0_release.apk"
+$apkDest = Join-Path $outDir "笔迹脉搏_PenPulse_v${appVer}_release.apk"
 Copy-Item -Path $apkSrc -Destination $apkDest -Force
 $sizeMb = [math]::Round((Get-Item $apkDest).Length / 1MB, 2)
 Write-Host "[4/4] SUCCESS! APK copied to: $apkDest ($sizeMb MB)"
