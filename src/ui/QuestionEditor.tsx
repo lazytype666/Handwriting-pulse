@@ -1,5 +1,7 @@
+import * as FileSystem from 'expo-file-system/legacy';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Image,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
@@ -12,26 +14,28 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { getApiCapabilitySnapshot, subscribeApiConfig } from '../config/apiConfig';
 import {
-  isHostedGatewayEnabled,
   parseLatexBlocks,
   SAMPLE_PROBLEMS,
   type HandwritingPulseEngine,
 } from '../engine';
-import { latexToReadableMath } from '../utils/mathFormat';
+import { VISION_UNSUPPORTED_ERROR_CODE } from '../engine/problemIngestor';
 import {
   captureProblemForIngest,
-  hasConfiguredVlmEndpoint,
   IS_EXPO_GO,
+  recognizeRawTextWithMlKit,
   type OcrSource,
 } from '../ocr';
+import { latexToReadableMath } from '../utils/mathFormat';
 import { ActionButton } from './Controls';
 import { MathFormulaView, MathRichText } from './MathFormulaText';
 
 type Props = {
   question: string;
+  questionImageUri?: string | null;
   engine?: HandwritingPulseEngine;
-  onSave: (value: string) => void;
+  onSave: (value: string, imageUri?: string | null) => void;
   onOpenSettings?: () => void;
   onClose: () => void;
 };
@@ -39,19 +43,52 @@ type Message = { kind: 'info' | 'error'; text: string };
 
 const OCR_SOURCE_LABEL: Record<string, string> = {
   vlm_local: '本地视觉模型提取 LaTeX',
-  vlm_cloud: '商用 VLM API 提取 LaTeX',
-  mlkit_llm_refined: '端侧 ML Kit + 公式修复',
+  vlm_cloud: '多模态模型直接识图提取 LaTeX',
+  mlkit_llm_refined: '本机离线 OCR + 大模型精准修复 LaTeX',
   mlkit_local: '设备端 ML Kit 离线识别',
 };
 
-export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClose }: Props) {
+async function persistProblemPhoto(srcUri: string): Promise<string> {
+  const docDir = FileSystem.documentDirectory;
+  if (!docDir || !srcUri || srcUri.startsWith(docDir + 'problem-photos/')) return srcUri;
+  const photoDir = docDir + 'problem-photos/';
+  try {
+    const dirInfo = await FileSystem.getInfoAsync(photoDir);
+    if (!dirInfo.exists) {
+      await FileSystem.makeDirectoryAsync(photoDir, { intermediates: true });
+    }
+    const dest = `${photoDir}problem-${Date.now()}.jpg`;
+    await FileSystem.copyAsync({ from: srcUri, to: dest });
+    return dest;
+  } catch {
+    return srcUri;
+  }
+}
+
+export function QuestionEditor({
+  question,
+  questionImageUri = null,
+  engine,
+  onSave,
+  onOpenSettings,
+  onClose,
+}: Props) {
   const [draft, setDraft] = useState(question);
+  const [photoUri, setPhotoUri] = useState<string | null>(questionImageUri);
   const [busy, setBusy] = useState<OcrSource | 'retry' | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [consecutiveFailures, setConsecutiveFailures] = useState(0);
   const [message, setMessage] = useState<Message | null>(null);
   const [lastCropped, setLastCropped] = useState<{ source: OcrSource; uri: string } | null>(null);
+  const [cap, setCap] = useState(() => getApiCapabilitySnapshot());
   const running = useRef(false);
+
+  useEffect(() => {
+    setCap(getApiCapabilitySnapshot());
+    return subscribeApiConfig(() => {
+      setCap(getApiCapabilitySnapshot());
+    });
+  }, []);
 
   useEffect(() => {
     if (!busy) {
@@ -70,8 +107,6 @@ export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClo
     () => (draft.trim() && engine ? engine.getProblemCacheOverview(draft) : null),
     [draft, engine],
   );
-  const vlmReady = hasConfiguredVlmEndpoint();
-  const hostedGateway = isHostedGatewayEnabled();
 
   async function recognize(source: OcrSource, reuseCroppedUri?: string) {
     if (running.current) return;
@@ -82,19 +117,41 @@ export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClo
     try {
       const captured = await captureProblemForIngest(source, reuseCroppedUri);
       if (captured === null) return;
-      setLastCropped({ source, uri: captured.uri });
+      const stablePhotoUri = await persistProblemPhoto(captured.uri);
+      setPhotoUri(stablePhotoUri);
+      setLastCropped({ source, uri: stablePhotoUri });
 
       let recognizedText = captured.mlkitText ?? '';
       let sourceNote = OCR_SOURCE_LABEL.mlkit_local;
 
       if (engine) {
         if (captured.mode === 'vlm_only') {
-          const ingested = await engine.ingestProblemDraftFromImage(captured.uri);
-          recognizedText = ingested.problemText;
-          sourceNote = hostedGateway
-            ? '托管识题网关提取 LaTeX'
-            : (ingested.ocrSource && OCR_SOURCE_LABEL[ingested.ocrSource]) ||
-              OCR_SOURCE_LABEL.vlm_cloud;
+          try {
+            const ingested = await engine.ingestProblemDraftFromImage(stablePhotoUri);
+            recognizedText = ingested.problemText;
+            sourceNote = cap.hostedGateway
+              ? '托管识题网关提取 LaTeX'
+              : (ingested.ocrSource && OCR_SOURCE_LABEL[ingested.ocrSource]) ||
+                OCR_SOURCE_LABEL.vlm_cloud;
+          } catch (vlmErr) {
+            const errMsg = vlmErr instanceof Error ? vlmErr.message : String(vlmErr);
+            // 若实测当前模型不支持直接传图，在独立 APK 上无缝接管本机 ML Kit + 当前大模型 LaTeX 修复
+            if (errMsg.includes(VISION_UNSUPPORTED_ERROR_CODE) && !IS_EXPO_GO) {
+              const rawMlkit = await recognizeRawTextWithMlKit(stablePhotoUri);
+              if (!rawMlkit.trim()) {
+                throw new Error(
+                  '当前模型实测不支持直接识图，本机离线 OCR 也未读出清晰文字，请拉近拍清题目或前往「设置」补充支持识图的模型。',
+                );
+              }
+              const repaired = await engine.ingestProblemDraftFromOcr(rawMlkit);
+              recognizedText = repaired.problemText;
+              sourceNote =
+                (repaired.ocrSource && OCR_SOURCE_LABEL[repaired.ocrSource]) ||
+                OCR_SOURCE_LABEL.mlkit_llm_refined;
+            } else {
+              throw vlmErr;
+            }
+          }
         } else if (captured.mlkitText) {
           const ingested = await engine.ingestProblemDraftFromOcr(captured.mlkitText);
           recognizedText = ingested.problemText;
@@ -113,19 +170,21 @@ export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClo
       });
       setLastCropped(null);
       setConsecutiveFailures(0);
+      setCap(getApiCapabilitySnapshot());
       setMessage({
         kind: 'info',
-        text: `已通过「${sourceNote}」填入预览。请核对公式与上下标后点「完成」，系统将在后台生成解题图谱、动态检测 Logits 与封存答案。`,
+        text: `已通过「${sourceNote}」填入预览并保留原题照片。核对公式无误后点「完成」，原题照片将自动悬浮在画布上供对照，后台同步编译解题图谱。`,
       });
     } catch (error) {
       const nextFails = consecutiveFailures + 1;
       setConsecutiveFailures(nextFails);
-      const baseMsg = error instanceof Error ? error.message : '识别失败，请重试。';
+      const rawMsg = error instanceof Error ? error.message : '识别失败，请重试。';
+      const baseMsg = rawMsg.replace(VISION_UNSUPPORTED_ERROR_CODE + ':', '');
       setMessage({
         kind: 'error',
         text:
           nextFails >= 2
-            ? `${baseMsg}（已连续失败 ${nextFails} 次，建议直接在下方输入框粘贴纯文本题干或手动补全公式，一样支持完整解题图谱与离线伴学。）`
+            ? `${baseMsg}（已连续失败 ${nextFails} 次，可直接在下方粘贴题干或前往「设置」切换/补充支持识图的模型。）`
             : baseMsg,
       });
     } finally {
@@ -147,7 +206,7 @@ export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClo
                 题干与解题图谱
               </Text>
               <Text style={styles.help}>
-                可粘贴任意题目（支持 $...$ 数学式），或拍照/选图裁剪后直连商用 VLM 识题；确认保存后后台将静默生成该题专属步骤图谱、易错点检测 Logits 并封存答案。
+                可拍照/选图裁剪识题（原图支持悬浮在画布上对照），或粘贴数学题目（支持 $...$ / $$...$$ 公式）；点「完成」后后台静默编译步骤图谱与防剧透提示。
               </Text>
               <View style={styles.ocrRow}>
                 <ActionButton
@@ -186,23 +245,47 @@ export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClo
                   />
                 )}
               </View>
-              {hostedGateway && (
+
+              {/* 实时准确的模型与识图状态条（绝不再对已配置 LLM 误报“尚未配置”） */}
+              {cap.hostedGateway ? (
                 <Text style={styles.gatewayBanner}>
-                  已切换至托管网关（隐藏客户端 API Key · 自动复用云端解题图谱共享缓存）
+                  已接入托管网关（隐藏客户端 API Key · 自动复用云端共享解题图谱缓存）
                 </Text>
-              )}
-              {!vlmReady && (
+              ) : cap.vlmDirectReady ? (
+                <View style={styles.readyBox}>
+                  <Text style={styles.readyText}>
+                    {cap.vlmVisionStatus === 'supported'
+                      ? `已就绪：当前模型（${cap.vlmModel}）已实测支持直接识图，可直接拍照提取精准 LaTeX 与解题图谱。`
+                      : `已配置模型（${cap.vlmModel}）：首次拍照或前往「设置」点「测试连接」会自动实测该模型是否支持直接识图${IS_EXPO_GO ? '' : '（若仅支持纯文本将自动切本机离线 OCR + 大模型 LaTeX 修复）'}。`}
+                  </Text>
+                  {onOpenSettings && cap.vlmVisionStatus !== 'supported' && (
+                    <ActionButton label="去测识图能力" onPress={onOpenSettings} />
+                  )}
+                </View>
+              ) : cap.llmConfigured ? (
+                <View style={styles.infoBox}>
+                  <Text style={styles.infoText}>
+                    {IS_EXPO_GO
+                      ? `已配置推理模型（${cap.llmModel}）用于解题图谱与提示；实测该模型暂不支持直接传图，如需拍照识题请前往「设置」高级区补充支持识图的 VLM 模型。`
+                      : `已配置推理模型（${cap.llmModel}，实测不支持直接传图）：拍照时将自动采用「本机离线 ML Kit OCR + ${cap.llmModel} 精准修复 LaTeX」；如需纯图直识也可在「设置」补充 VLM。`}
+                  </Text>
+                  {onOpenSettings && (
+                    <ActionButton label="设置 / 补充识图模型" onPress={onOpenSettings} />
+                  )}
+                </View>
+              ) : (
                 <View style={styles.noticeBox}>
                   <Text style={styles.notice}>
                     {IS_EXPO_GO
-                      ? '尚未配置模型 API Key 或托管网关。填入你自己的多模态 API Key 即可解锁拍照识题与专属图谱，或直接手填题干 / 加载离线示例。'
-                      : '尚未配置多模态 API Key 或托管网关，当前拍照将走本机离线 OCR 与离线兜底提示；填入你自己的 API Key 可提升复杂公式识别与解题图谱精度。'}
+                      ? '尚未配置模型 API Key 或托管网关。填入你自己的 API Key 并测速即可解锁拍照识题与专属图谱，或直接加载下方离线示例。'
+                      : '尚未配置在线 API Key 或托管网关，当前拍照将走本机离线 ML Kit OCR 与离线提示；填入自己的 API Key 可显著提升 LaTeX 公式识别与解题图谱精度。'}
                   </Text>
                   {onOpenSettings && (
                     <ActionButton label="填入我的 API Key" onPress={onOpenSettings} />
                   )}
                 </View>
               )}
+
               {message && (
                 <Text
                   accessibilityLiveRegion="polite"
@@ -211,6 +294,22 @@ export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClo
                   {message.text}
                 </Text>
               )}
+
+              {photoUri && (
+                <View style={styles.photoPreviewRow}>
+                  <Image source={{ uri: photoUri }} style={styles.photoThumb} resizeMode="contain" />
+                  <View style={styles.photoMeta}>
+                    <Text style={styles.photoTitle}>已保存裁剪原题照片</Text>
+                    <Text style={styles.photoSub}>
+                      点「完成」后将自动以悬浮窗形式挂在画布上，可拖拽移动、缩放或收起。
+                    </Text>
+                    <View style={styles.photoActions}>
+                      <ActionButton label="移除原图" onPress={() => setPhotoUri(null)} />
+                    </View>
+                  </View>
+                </View>
+              )}
+
               <View style={styles.sampleSection}>
                 <Text style={styles.sampleTitle}>快速加载示例题目（离线自带图谱）：</Text>
                 <View style={styles.sampleWrap}>
@@ -220,7 +319,10 @@ export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClo
                       <Pressable
                         key={sample.id}
                         accessibilityRole="button"
-                        onPress={() => setDraft(sample.problemText)}
+                        onPress={() => {
+                          setDraft(sample.problemText);
+                          setPhotoUri(null);
+                        }}
                         style={({ pressed }) => [
                           styles.sampleChip,
                           active && styles.sampleChipActive,
@@ -304,7 +406,10 @@ export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClo
                 <ActionButton
                   label="清空"
                   disabled={busy !== null}
-                  onPress={() => setDraft('')}
+                  onPress={() => {
+                    setDraft('');
+                    setPhotoUri(null);
+                  }}
                 />
                 <ActionButton label="取消" onPress={onClose} />
                 <ActionButton
@@ -313,7 +418,7 @@ export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClo
                   disabled={busy !== null}
                   onPress={() => {
                     Keyboard.dismiss();
-                    onSave(draft.trim());
+                    onSave(draft.trim(), photoUri);
                   }}
                 />
               </View>
@@ -331,7 +436,7 @@ const styles = StyleSheet.create({
   align: { padding: 12, alignItems: 'center' },
   card: {
     width: '100%',
-    maxWidth: 620,
+    maxWidth: 640,
     padding: 16,
     borderRadius: 10,
     backgroundColor: '#fff',
@@ -343,13 +448,41 @@ const styles = StyleSheet.create({
   gatewayBanner: {
     color: '#1e5240',
     backgroundColor: '#e7f5ee',
-    borderWidth: 1,
-    borderColor: '#b0d4c2',
     borderRadius: 6,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    fontSize: 12,
+    borderWidth: 1,
+    borderColor: '#b7dcc8',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 12.5,
     fontWeight: '600',
+  },
+  readyBox: {
+    backgroundColor: '#e8f5ee',
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#b7dcc8',
+    padding: 9,
+    gap: 6,
+    alignItems: 'flex-start',
+  },
+  readyText: {
+    color: '#1e5240',
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  infoBox: {
+    backgroundColor: '#eef5f8',
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#bfd7e4',
+    padding: 9,
+    gap: 6,
+    alignItems: 'flex-start',
+  },
+  infoText: {
+    color: '#21495e',
+    fontSize: 12.5,
+    lineHeight: 18,
   },
   noticeBox: {
     backgroundColor: '#fbf3df',
@@ -363,6 +496,26 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 19,
   },
+  photoPreviewRow: {
+    flexDirection: 'row',
+    gap: 10,
+    padding: 8,
+    borderRadius: 8,
+    backgroundColor: '#f5f9f7',
+    borderWidth: 1,
+    borderColor: '#d2e2da',
+    alignItems: 'center',
+  },
+  photoThumb: {
+    width: 96,
+    height: 68,
+    borderRadius: 6,
+    backgroundColor: '#e9f0ec',
+  },
+  photoMeta: { flex: 1, gap: 4 },
+  photoTitle: { fontSize: 12.5, fontWeight: '700', color: '#203b31' },
+  photoSub: { fontSize: 11.5, lineHeight: 16, color: '#4d655c' },
+  photoActions: { flexDirection: 'row', marginTop: 2 },
   message: { color: '#245044', fontSize: 13, lineHeight: 19 },
   error: { color: '#822e21' },
   sampleSection: { gap: 6 },
@@ -415,7 +568,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 8,
   },
-  formulaText: { fontSize: 12.5, color: '#1b4034', fontWeight: '600' },
   cacheBox: {
     padding: 9,
     borderRadius: 6,
@@ -425,6 +577,5 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   cacheTitle: { fontSize: 12.5, fontWeight: '700', color: '#1e4d40' },
-  cacheStep: { fontSize: 12, color: '#31584c' },
   actions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 8 },
 });

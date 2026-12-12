@@ -29,9 +29,24 @@ import { ConfirmDialog } from './src/ui/ConfirmDialog';
 import { ActionButton } from './src/ui/Controls';
 import { DiagnosticsPanel } from './src/ui/DiagnosticsPanel';
 import { ExportDialog, type ExportResult } from './src/ui/ExportDialog';
+import { FloatingProblemWindow } from './src/ui/FloatingProblemWindow';
 import { HintCard } from './src/ui/HintCard';
 import { HistoryView } from './src/ui/HistoryView';
 import { QuestionEditor } from './src/ui/QuestionEditor';
+import { latexToReadableMath } from './src/utils/mathFormat';
+
+const PEN_WIDTH_OPTIONS: Array<{ width: number; label: string; dot: number }> = [
+  { width: 1.5, label: '细', dot: 4 },
+  { width: 2.4, label: '中', dot: 6.5 },
+  { width: 3.8, label: '粗', dot: 9.5 },
+  { width: 5.4, label: '特粗', dot: 13 },
+];
+
+const ERASER_WIDTH_OPTIONS: Array<{ width: number; label: string; ring: number }> = [
+  { width: 16, label: '小', ring: 9 },
+  { width: 26, label: '中', ring: 13 },
+  { width: 42, label: '大', ring: 17 },
+];
 
 function describeError(error: unknown) {
   return error instanceof Error ? error.message : '请检查可用存储空间后重试。';
@@ -119,15 +134,33 @@ function Workspace() {
   const [totalAnnotations, setTotalAnnotations] = useState<number>(0);
   const [thresholds, setThresholds] = useState(DEFAULT_THRESHOLDS);
   const [tool, setTool] = useState<InkTool>('pen');
+  const [penWidth, setPenWidth] = useState<number>(2.4);
+  const [eraserWidth, setEraserWidth] = useState<number>(26);
+  const [scribbleEraseEnabled, setScribbleEraseEnabled] = useState<boolean>(true);
   const [history, setHistory] = useState<CanvasHistory>({
     canUndo: false,
     canRedo: false,
   });
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [question, setQuestion] = useState('');
+  const [questionImageUri, setQuestionImageUri] = useState<string | null>(null);
+  const [showFloatingProblem, setShowFloatingProblem] = useState(false);
+  const [paperSize, setPaperSize] = useState({ width: width, height: Math.max(300, height - 110) });
+  const [canvasToast, setCanvasToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [prewarmState, setPrewarmState] = useState<'idle' | 'prewarming' | 'ready' | 'offline'>('idle');
   const [view, setView] = useState<'question' | 'history' | 'coach' | 'settings' | null>(null);
   const [events, setEvents] = useState<StallEvent[]>([]);
+
+  const showTransientToast = useCallback((msg: string) => {
+    clearTimeout(toastTimerRef.current);
+    setCanvasToast(msg);
+    toastTimerRef.current = setTimeout(() => {
+      setCanvasToast(null);
+    }, 2200);
+  }, []);
+
+  useEffect(() => () => clearTimeout(toastTimerRef.current), []);
 
   // 1. 初始化加载客户端自定义模型设置、本地持久化运动指纹、个性化权重、数字孪生及可选 ONNX 原生加速轨
   useEffect(() => {
@@ -158,7 +191,7 @@ function Workspace() {
     void engineRef.current.persistAllState();
   }, []);
 
-  const { current, advance, dismiss, dismissWithThinking, trigger } = useHints(
+  const { current, advance, dismiss, dismissWithThinking, dismissOnWriteStart, trigger } = useHints(
     question,
     engineRef.current,
     onFeedbackPersist,
@@ -167,9 +200,26 @@ function Workspace() {
   const onStall = useCallback(
     (event: StallEvent) => {
       setEvents((previous) => [...previous, event]);
-      trigger(event, undefined, engineRef.current.getSuggestedHintLevel());
+      trigger(event, undefined, engineRef.current.getSuggestedHintLevel(), false);
     },
     [trigger],
+  );
+
+  // 开始落笔书写时立即收起当前提示卡，避免遮挡笔迹
+  const onStrokeStart = useCallback(
+    (activeTool: InkTool) => {
+      if (activeTool === 'pen') {
+        dismissOnWriteStart();
+      }
+    },
+    [dismissOnWriteStart],
+  );
+
+  const onScribbleErase = useCallback(
+    (erasedCount: number) => {
+      showTransientToast(`已涂抹快捷擦除 ${erasedCount} 笔（点“撤销”可恢复）`);
+    },
+    [showTransientToast],
   );
 
   // 2. 笔迹落笔完成 / 撤销事件实时进入双流神经语法编码器与因果认知状态网络
@@ -248,7 +298,8 @@ function Workspace() {
       onFeedbackPersist();
       if (outcome.triggerEvent) {
         setEvents((previous) => [...previous, outcome.triggerEvent!]);
-        trigger(outcome.triggerEvent, outcome.preferredStyle);
+        // 用户主动点“我卡住了”，强制立刻展示对应当前书写情况的提示
+        trigger(outcome.triggerEvent, outcome.preferredStyle, engineRef.current.getSuggestedHintLevel(), true);
       }
     },
     [syncAnnotationCounter, onFeedbackPersist, trigger],
@@ -334,6 +385,13 @@ function Workspace() {
         </Text>
         <View style={styles.topActions}>
           <ActionButton label={question ? '查看题干' : '题干'} onPress={() => setView('question')} />
+          {(Boolean(question.trim()) || Boolean(questionImageUri)) && (
+            <ActionButton
+              label={questionImageUri ? '原题浮窗' : '题目浮窗'}
+              selected={showFloatingProblem}
+              onPress={() => setShowFloatingProblem((v) => !v)}
+            />
+          )}
           <ActionButton label="历史" onPress={() => setView('history')} />
           <ActionButton label="学情报告" onPress={() => setView('coach')} />
           <ActionButton label="设置" onPress={() => setView('settings')} />
@@ -357,19 +415,36 @@ function Workspace() {
         )}
         {width >= 600 && !!question && (
           <Text numberOfLines={1} style={styles.preview}>
-            {question}
+            {latexToReadableMath(question)}
           </Text>
         )}
       </View>
-      <View style={styles.paper}>
+      <View
+        style={styles.paper}
+        onLayout={(e) => {
+          const { width: pw, height: ph } = e.nativeEvent.layout;
+          if (pw > 0 && ph > 0) {
+            setPaperSize((prev) =>
+              Math.abs(prev.width - pw) > 1 || Math.abs(prev.height - ph) > 1
+                ? { width: pw, height: ph }
+                : prev,
+            );
+          }
+        }}
+      >
         <InkCanvas
           ref={canvas}
           tool={tool}
+          penWidth={penWidth}
+          eraserWidth={eraserWidth}
+          scribbleEraseEnabled={scribbleEraseEnabled}
           thresholds={thresholds}
           onStall={onStall}
           onDiagnostics={onDiagnostics}
+          onStrokeStart={onStrokeStart}
           onStrokeComplete={onStrokeComplete}
           onStrokeUndo={onStrokeUndo}
+          onScribbleErase={onScribbleErase}
           onHistory={setHistory}
         />
         <DiagnosticsPanel
@@ -396,6 +471,22 @@ function Workspace() {
           totalAnnotations={totalAnnotations}
           compact={width < 460}
         />
+        <FloatingProblemWindow
+          visible={showFloatingProblem}
+          question={question}
+          imageUri={questionImageUri}
+          canvasWidth={paperSize.width}
+          canvasHeight={paperSize.height}
+          onEdit={() => setView('question')}
+          onClose={() => setShowFloatingProblem(false)}
+        />
+        {canvasToast && (
+          <View pointerEvents="none" style={styles.toastWrap}>
+            <View style={styles.toastPill}>
+              <Text style={styles.toastText}>{canvasToast}</Text>
+            </View>
+          </View>
+        )}
         {current && (
           <View pointerEvents="box-none" style={[styles.hintSpace, { maxHeight: height < 400 ? '94%' : '68%' }]}>
             <HintCard current={current} advance={advance} dismiss={dismiss} dismissWithThinking={dismissWithThinking} />
@@ -406,6 +497,100 @@ function Workspace() {
         <View style={styles.tools}>
           <ActionButton label="笔" selected={tool === 'pen'} onPress={() => setTool('pen')} />
           <ActionButton label="橡皮" selected={tool === 'eraser'} onPress={() => setTool('eraser')} />
+
+          {/* 画笔 / 橡皮粗细调节器 */}
+          <View style={styles.strokeGroup}>
+            {tool === 'pen' ? (
+              <>
+                {PEN_WIDTH_OPTIONS.map((opt) => {
+                  const active = Math.abs(penWidth - opt.width) < 0.05;
+                  return (
+                    <Pressable
+                      key={opt.label}
+                      accessibilityRole="button"
+                      accessibilityLabel={`画笔粗细 ${opt.label}`}
+                      onPress={() => setPenWidth(opt.width)}
+                      style={({ pressed }) => [
+                        styles.sizeBtn,
+                        active && styles.sizeBtnActive,
+                        pressed && styles.sizeBtnPressed,
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.penDot,
+                          {
+                            width: opt.dot,
+                            height: opt.dot,
+                            borderRadius: opt.dot / 2,
+                            backgroundColor: active ? '#ffffff' : '#23352f',
+                          },
+                        ]}
+                      />
+                    </Pressable>
+                  );
+                })}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="切换画笔涂写快捷擦除"
+                  onPress={() => {
+                    setScribbleEraseEnabled((prev) => {
+                      const next = !prev;
+                      showTransientToast(next ? '已开启：画笔来回涂写可快捷擦除' : '已关闭画笔涂写快捷擦除');
+                      return next;
+                    });
+                  }}
+                  style={({ pressed }) => [
+                    styles.scribbleToggle,
+                    scribbleEraseEnabled && styles.scribbleToggleActive,
+                    pressed && styles.sizeBtnPressed,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.scribbleText,
+                      scribbleEraseEnabled && styles.scribbleTextActive,
+                    ]}
+                  >
+                    {scribbleEraseEnabled ? '涂擦开' : '涂擦关'}
+                  </Text>
+                </Pressable>
+              </>
+            ) : (
+              ERASER_WIDTH_OPTIONS.map((opt) => {
+                const active = Math.abs(eraserWidth - opt.width) < 0.5;
+                return (
+                  <Pressable
+                    key={opt.label}
+                    accessibilityRole="button"
+                    accessibilityLabel={`橡皮大小 ${opt.label}`}
+                    onPress={() => setEraserWidth(opt.width)}
+                    style={({ pressed }) => [
+                      styles.eraserSizeBtn,
+                      active && styles.sizeBtnActive,
+                      pressed && styles.sizeBtnPressed,
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.eraserRing,
+                        {
+                          width: opt.ring,
+                          height: opt.ring,
+                          borderRadius: opt.ring / 2,
+                          borderColor: active ? '#ffffff' : '#27473d',
+                        },
+                      ]}
+                    />
+                    <Text style={[styles.eraserLabel, active && styles.eraserLabelActive]}>
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })
+            )}
+          </View>
+
           <ActionButton
             label="撤销"
             disabled={!history.canUndo}
@@ -438,17 +623,21 @@ function Workspace() {
       {view === 'question' && (
         <QuestionEditor
           question={question}
+          questionImageUri={questionImageUri}
           engine={engineRef.current}
           onOpenSettings={() => setView('settings')}
           onClose={() => setView(null)}
-          onSave={(value) => {
+          onSave={(value, nextImageUri) => {
             if (value !== question) {
               dismiss();
               if (question.trim()) {
                 void engineRef.current.finalizeCurrentSession();
               }
             }
+            const resolvedImage = nextImageUri !== undefined ? nextImageUri : questionImageUri;
             setQuestion(value);
+            setQuestionImageUri(resolvedImage);
+            setShowFloatingProblem(Boolean(value.trim() || resolvedImage));
             setView(null);
             if (!value) {
               setPrewarmState('idle');
@@ -548,12 +737,28 @@ const styles = StyleSheet.create({
   prewarmReady: { backgroundColor: '#e9f4ee', borderColor: '#b3d4c2' },
   prewarmText: { fontSize: 11.5, fontWeight: '600', color: '#27473d' },
   paper: { flex: 1, overflow: 'hidden', backgroundColor: '#fff' },
+  toastWrap: {
+    position: 'absolute',
+    top: 12,
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 30,
+  },
+  toastPill: {
+    backgroundColor: 'rgba(28,53,45,0.9)',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 18,
+  },
+  toastText: { color: '#ffffff', fontSize: 12.5, fontWeight: '600' },
   hintSpace: {
     position: 'absolute',
     bottom: 8,
     left: 8,
     right: 8,
     alignItems: 'center',
+    zIndex: 25,
   },
   toolbar: {
     flexDirection: 'row',
@@ -566,7 +771,68 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     borderColor: '#ccd8d2',
   },
-  tools: { flexDirection: 'row', flexWrap: 'wrap', gap: 3 },
+  tools: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 3 },
+  strokeGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 6,
+    marginHorizontal: 2,
+    borderLeftWidth: StyleSheet.hairlineWidth,
+    borderRightWidth: StyleSheet.hairlineWidth,
+    borderColor: '#ccd8d2',
+  },
+  sizeBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#f1f6f3',
+    borderWidth: 1,
+    borderColor: '#d0dfd8',
+  },
+  sizeBtnActive: {
+    backgroundColor: '#254a3d',
+    borderColor: '#254a3d',
+  },
+  sizeBtnPressed: { opacity: 0.7 },
+  penDot: {},
+  scribbleToggle: {
+    minHeight: 32,
+    paddingHorizontal: 9,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#f1f6f3',
+    borderWidth: 1,
+    borderColor: '#ccdcd5',
+    marginLeft: 2,
+  },
+  scribbleToggleActive: {
+    backgroundColor: '#e5f2eb',
+    borderColor: '#69a287',
+  },
+  scribbleText: { fontSize: 12, fontWeight: '600', color: '#587066' },
+  scribbleTextActive: { color: '#1f4d3b' },
+  eraserSizeBtn: {
+    height: 34,
+    paddingHorizontal: 9,
+    borderRadius: 17,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: '#f1f6f3',
+    borderWidth: 1,
+    borderColor: '#d0dfd8',
+  },
+  eraserRing: {
+    borderWidth: 1.6,
+    backgroundColor: 'transparent',
+  },
+  eraserLabel: { fontSize: 12, fontWeight: '600', color: '#27473d' },
+  eraserLabelActive: { color: '#ffffff' },
   crashScreen: { flex: 1, backgroundColor: '#f7faf8', justifyContent: 'center', padding: 20 },
   crashCard: {
     backgroundColor: '#ffffff',

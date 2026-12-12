@@ -411,18 +411,63 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
   public getSyntaxContextForHint(): {
     recognizedLatex?: string;
     matchedStepIndex?: number;
+    totalSteps?: number;
+    stepProgress?: number;
+    anchorGap?: number;
+    strokeCount?: number;
+    currentStepGoal?: string;
+    nextStepGoal?: string;
+    remainingStepGoals?: string[];
+    missingExpectedTokens?: string[];
     pitfallWarning?: string;
+    sealedFinalAnswer?: string;
   } {
+    const entry = this.solutionCache.getEntry(this.problemText);
+    const steps = entry?.steps ?? [];
+    const matchedIdx =
+      this.latestSyntax && this.latestSyntax.matchedStepIndex >= 0
+        ? this.latestSyntax.matchedStepIndex
+        : steps.length > 0
+          ? 0
+          : -1;
+    const clampedIdx =
+      matchedIdx >= 0 && steps.length > 0 ? Math.min(matchedIdx, steps.length - 1) : -1;
+    const curStep = clampedIdx >= 0 ? steps[clampedIdx] : undefined;
+    const nextStep = clampedIdx >= 0 && clampedIdx + 1 < steps.length ? steps[clampedIdx + 1] : undefined;
+    const recognized = this.latestSyntax?.recognizedLatex?.trim() || '';
+
+    let missingExpectedTokens: string[] | undefined;
+    if (curStep?.expectedTokens?.length) {
+      const missing = curStep.expectedTokens
+        .filter((tok) => tok.trim() && !recognized.includes(tok.trim()))
+        .slice(0, 4);
+      if (missing.length > 0) missingExpectedTokens = missing;
+    }
+
+    const penStrokeCount = this.activeStrokes.filter((s) => s.tool !== 'eraser').length;
+
     return {
-      ...(this.latestSyntax?.recognizedLatex
-        ? { recognizedLatex: this.latestSyntax.recognizedLatex }
+      ...(recognized ? { recognizedLatex: recognized } : {}),
+      ...(clampedIdx >= 0 ? { matchedStepIndex: clampedIdx } : {}),
+      ...(steps.length > 0 ? { totalSteps: steps.length } : {}),
+      ...(this.latestSyntax ? { stepProgress: this.latestSyntax.stepProgress } : {}),
+      ...(this.latestSyntax ? { anchorGap: this.latestSyntax.anchorGap } : {}),
+      strokeCount: penStrokeCount,
+      ...(curStep?.goalDescription ? { currentStepGoal: curStep.goalDescription } : {}),
+      ...(nextStep?.goalDescription ? { nextStepGoal: nextStep.goalDescription } : {}),
+      ...(clampedIdx >= 0
+        ? {
+            remainingStepGoals: steps
+              .slice(clampedIdx, clampedIdx + 4)
+              .map((s) => s.goalDescription)
+              .filter(Boolean),
+          }
         : {}),
-      ...(this.latestSyntax && this.latestSyntax.matchedStepIndex >= 0
-        ? { matchedStepIndex: this.latestSyntax.matchedStepIndex }
-        : {}),
+      ...(missingExpectedTokens ? { missingExpectedTokens } : {}),
       ...(this.latestSyntax?.hitPitfall?.warningHint
         ? { pitfallWarning: this.latestSyntax.hitPitfall.warningHint }
         : {}),
+      ...(entry?.sealedFinalAnswer ? { sealedFinalAnswer: entry.sealedFinalAnswer } : {}),
     };
   }
 

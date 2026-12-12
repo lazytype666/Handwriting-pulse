@@ -4,6 +4,8 @@ import {
   getEffectiveEdgeLlmConfig,
   getEffectiveLlmConfig,
   getEffectiveVlmConfig,
+  isVisionUnsupportedError,
+  markRuntimeVisionCapability,
 } from '../config/apiConfig';
 import {
   resolveChatEndpoint,
@@ -29,18 +31,57 @@ export interface IngestedProblemResult {
   ocrSource?: 'text' | 'mlkit_local' | 'mlkit_llm_refined' | 'vlm_local' | 'vlm_cloud';
 }
 
-const COMMERCIAL_VLM_TIMEOUT_MS = 15000;
+const COMMERCIAL_VLM_TIMEOUT_MS = 22000;
 const LOCAL_VLM_TIMEOUT_MS = 45000;
 
+export const VISION_UNSUPPORTED_ERROR_CODE = 'ERR_VISION_UNSUPPORTED';
+
 const VLM_OCR_SYSTEM_PROMPT = [
-  '你是大学数学试卷排版与公式识别助手。只提取图片中的数学题目完整文字与公式，输出规范的 Markdown + LaTeX 题干，绝不解题、不给出任何解答步骤或答案。',
-  '行内公式用 $...$ 包裹，独立公式块用 $$...$$ 包裹；特别注意精准还原分式 \\frac{}{}、多重/曲线积分 \\iint/\\oint、极限下标 \\lim_{x \\to 0}、分段函数 \\begin{cases}...\\end{cases}、矩阵/行列式 \\begin{bmatrix}/\\begin{vmatrix}、偏导 \\partial、梯度 \\nabla 与希腊字母。',
-].join('');
+  '你是高精度大学数学试卷 OCR 与 LaTeX 排版转写专家。只忠实提取图片中的完整题目文字与数学公式，严禁解题、严禁补充推导步骤或答案，严禁输出开场白或 Markdown 代码块。',
+  '精准 LaTeX 规范：',
+  '1) 行内公式统一用 $...$，独立公式块用 $$...$$，不要使用 \\(...\\) 或 \\[...\\]；',
+  '2) 所有分式必须写完整大括号 \\frac{分子}{分母}，根号写 \\sqrt{...}，多字符上下标务必加花括号如 e^{-x^2}、x_{n+1}、\\lim_{x \\to 0^+}；',
+  '3) 严格保留积分 \\int_{a}^{b}、重积分 \\iint_D / \\iiint_\\Omega、曲线积分 \\oint_L、求和 \\sum_{n=1}^{\\infty}、偏导 \\partial、梯度 \\nabla、微分 \\mathrm{d}x 与所有希腊字母；',
+  '4) 矩阵与行列式使用 \\begin{bmatrix}...\\end{bmatrix} / \\begin{pmatrix}...\\end{pmatrix} / \\begin{vmatrix}...\\end{vmatrix}，分段函数使用 \\begin{cases}...\\end{cases}，逐元素核对符号正负号与角标，不漏任何已知条件或问号。',
+].join('\n');
 
 const OCR_REPAIR_SYSTEM_PROMPT = [
-  '你是数学 OCR 文本规范化助手。输入是从手机端 OCR 提取的混排纯文本（可能把分式、上下标或积分上下限压扁了）。',
-  '请完整保留原有的中文/英文题干措辞与标点，只把其中的数学表达式改写为标准 $...$ LaTeX 格式；仅返回规范化后的整句题干，绝不解题、不化简计算、不输出答案。',
-].join('');
+  '你是大学数学 OCR 精准校对与 LaTeX 复原助手。输入是手机离线 OCR 提取的原始文本，其中分式、上下标、积分上下限、根号或矩阵可能被压扁或错认（如把 x^2 认成 x2、把 \\lim 认成 lim、把 \\alpha 认成 a）。',
+  '请完整保留原中文题干与标点，只把数学表达式精准还原为规范 $...$ / $$...$$ LaTeX（所有 \\frac{}{}、上下标大括号、积分限、矩阵与分段函数写规范）；直接返回修复后的完整题干，不要加任何解释、代码块、解题步骤或答案。',
+].join('\n');
+
+/** 对 VLM / LLM 输出的题干做确定性 LaTeX 规整，消除常见排版瑕疵 */
+export function normalizeRecognizedLatex(raw: string): string {
+  let out = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .replace(/^```(?:markdown|latex|tex|md)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .replace(/^(?:题目如下|识别结果|题干如下|输出|示例输出)[:：]\s*/i, '')
+    .trim();
+
+  // 统一 \[...\] -> $$...$$，\(...\) -> $...$
+  out = out.replace(/\\\[([\s\S]*?)\\\]/g, (_, inner: string) => `$$${inner.trim()}$$`);
+  out = out.replace(/\\\(([\s\S]*?)\\\)/g, (_, inner: string) => `$${inner.trim()}$`);
+
+  // 修复常见简写 \frac12 -> \frac{1}{2}，\sqrt2 -> \sqrt{2}
+  out = out.replace(/\\frac\s*([0-9A-Za-z])\s*([0-9A-Za-z])/g, '\\frac{$1}{$2}');
+  out = out.replace(/\\sqrt\s*([0-9A-Za-z])(?![A-Za-z{])/g, '\\sqrt{$1}');
+
+  // 清理公式块内部误出现的全角符号
+  out = out.replace(/(\$\$[\s\S]+?\$\$|\$[^$\n]+\$)/g, (seg) =>
+    seg
+      .replace(/（/g, '(')
+      .replace(/）/g, ')')
+      .replace(/＝/g, '=')
+      .replace(/＋/g, '+')
+      .replace(/－/g, '-')
+      .replace(/，/g, ',')
+      .replace(/；/g, ';'),
+  );
+
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
 
 function hashProblemText(text: string): string {
   let h = 2166136261;
@@ -51,12 +92,13 @@ function hashProblemText(text: string): string {
   return 'prob_' + (h >>> 0).toString(16).padStart(8, '0');
 }
 
-/** 统一解析视觉识题端点：优先读取客户端「模型设置」，其次环境变量（支持单独 VLM 或复用多模态 LLM） */
+/** 统一解析视觉识题端点：依据实测探测状态而非死规定模型名 */
 export function resolveVlmConnection(): {
   base: string;
   apiKey?: string;
   model: string;
   isLocal: boolean;
+  targetSlot: 'llm' | 'vlm' | 'env';
 } | null {
   const cfg = getEffectiveVlmConfig();
   if (!cfg) return null;
@@ -65,6 +107,7 @@ export function resolveVlmConnection(): {
     apiKey: cfg.apiKey,
     model: cfg.model,
     isLocal: cfg.isLocal,
+    targetSlot: cfg.targetSlot,
   };
 }
 
@@ -181,16 +224,10 @@ export class ProblemIngestorAdapter implements IProblemIngestorAdapter {
           const data = (await res.json()) as CompletionResponse;
           const content = data?.choices?.[0]?.message?.content;
           if (typeof content === 'string') {
-            const repaired = content
-              .replace(/<think>[\s\S]*?<\/think>/gi, '')
-              .replace(/<think>[\s\S]*$/gi, '')
-              .replace(/^```(?:markdown|latex|md)?\s*/i, '')
-              .replace(/```$/i, '')
-              .replace(/^(?:输出|示例输出)[:：]\s*/i, '')
-              .trim();
+            const repaired = normalizeRecognizedLatex(content);
             if (
               repaired &&
-              repaired.length <= Math.max(240, normalized.length * 2.4) &&
+              repaired.length <= Math.max(320, normalized.length * 2.8) &&
               !/\\boxed|解[:：]|答案[:：]|To find the/i.test(repaired)
             ) {
               return this.ingestFromText(repaired, 'mlkit_llm_refined', true);
@@ -288,8 +325,8 @@ export class ProblemIngestorAdapter implements IProblemIngestorAdapter {
           body: JSON.stringify({
             model: conn.model,
             stream: false,
-            temperature: 0.1,
-            max_tokens: 800,
+            temperature: 0.05,
+            max_tokens: 1200,
             messages: [
               { role: 'system', content: VLM_OCR_SYSTEM_PROMPT },
               {
@@ -297,7 +334,7 @@ export class ProblemIngestorAdapter implements IProblemIngestorAdapter {
                 content: [
                   {
                     type: 'text',
-                    text: '请精确识别图中数学题目的完整题干，输出 Markdown + LaTeX（公式用 $...$ 或 $$...$$ 包裹），不要解题或给提示。',
+                    text: '请逐字逐符号精准转写图中数学题目的完整题干与公式（行内 $...$，独立公式 $$...$$），特别核对分式、上下标、积分限、矩阵与正负号；绝不解题或输出答案。',
                   },
                   { type: 'image_url', image_url: { url: dataUrl } },
                 ],
@@ -306,6 +343,16 @@ export class ProblemIngestorAdapter implements IProblemIngestorAdapter {
           }),
         });
         if (!response.ok) {
+          const errBody = await response.text().catch(() => '');
+          if (isVisionUnsupportedError(response.status, errBody)) {
+            if (conn.targetSlot === 'llm' || conn.targetSlot === 'vlm') {
+              await markRuntimeVisionCapability(conn.targetSlot, 'unsupported');
+            }
+            const err = new Error(
+              `${VISION_UNSUPPORTED_ERROR_CODE}:当前模型（${conn.model}）不支持直接图片输入（HTTP ${response.status}）。`,
+            );
+            throw err;
+          }
           throw new Error(`视觉识题 API 返回状态 ${response.status}`);
         }
         const completion = (await response.json()) as CompletionResponse;
@@ -313,11 +360,10 @@ export class ProblemIngestorAdapter implements IProblemIngestorAdapter {
         if (typeof rawContent !== 'string' || !rawContent.trim()) {
           throw new Error('视觉模型未返回有效题干文本');
         }
-        const cleaned = rawContent
-          .replace(/<think>[\s\S]*?<\/think>/gi, '')
-          .replace(/^```(?:markdown|latex|md)?\s*/i, '')
-          .replace(/```$/i, '')
-          .trim();
+        if (conn.targetSlot === 'llm' || conn.targetSlot === 'vlm') {
+          void markRuntimeVisionCapability(conn.targetSlot, 'supported');
+        }
+        const cleaned = normalizeRecognizedLatex(rawContent);
         const result = await this.ingestFromText(
           cleaned,
           conn.isLocal ? 'vlm_local' : 'vlm_cloud',

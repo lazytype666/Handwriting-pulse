@@ -72,7 +72,16 @@ export function ApiSettingsView({ onClose, onSaved }: ApiSettingsViewProps) {
   }, []);
 
   function updateField<K extends keyof UserApiConfig>(field: K, value: UserApiConfig[K]) {
-    setDraft((prev) => ({ ...prev, [field]: value }));
+    setDraft((prev) => ({
+      ...prev,
+      [field]: value,
+      ...(field === 'llmBaseUrl' || field === 'llmModel' || field === 'llmApiKey'
+        ? { llmVisionStatus: 'unknown' as const }
+        : {}),
+      ...(field === 'vlmBaseUrl' || field === 'vlmModel' || field === 'vlmApiKey'
+        ? { vlmVisionStatus: 'unknown' as const }
+        : {}),
+    }));
     setTestResult(null);
     setNotice(null);
   }
@@ -83,7 +92,7 @@ export function ApiSettingsView({ onClose, onSaved }: ApiSettingsViewProps) {
     setNotice(null);
     try {
       await saveUserApiConfig(draft);
-      setNotice('配置已保存到本机并立即生效。');
+      setNotice('配置已保存到本机并立即生效。建议点「测试连接」自动实测该模型是否支持直接识图。');
       onSaved?.();
     } finally {
       setSaving(false);
@@ -112,6 +121,16 @@ export function ApiSettingsView({ onClose, onSaved }: ApiSettingsViewProps) {
     try {
       const res = await testApiConnection(draft, target);
       setTestResult(res);
+      if (res.ok) {
+        const nextDraft: UserApiConfig = {
+          ...draft,
+          llmVisionStatus: res.visionStatus,
+          ...(res.vlmVisionStatus ? { vlmVisionStatus: res.vlmVisionStatus } : {}),
+        };
+        setDraft(nextDraft);
+        await saveUserApiConfig(nextDraft);
+        onSaved?.();
+      }
     } finally {
       setTesting(false);
     }
@@ -199,7 +218,7 @@ export function ApiSettingsView({ onClose, onSaved }: ApiSettingsViewProps) {
               <View style={styles.card}>
                 <Text style={styles.cardTitle}>自定义大模型 API（解题图谱 / 拍照识题 / 教练诊断）</Text>
                 <Text style={styles.cardHelp}>
-                  点下方常用服务商可一键填入地址与推荐模型；推荐使用带视觉能力的多模态模型（如 qwen-vl-max、glm-4v-flash），一套 Key 同时打通拍照识题与解题图谱。
+                  点下方常用服务商可一键填入地址与参考模型；任意模型是否支持拍照识图不再靠名字死规定，点击「测试连接」会实发探针图片自动检测并自动保存结果。
                 </Text>
 
                 <View style={styles.presetWrap}>
@@ -217,9 +236,10 @@ export function ApiSettingsView({ onClose, onSaved }: ApiSettingsViewProps) {
                             mode: prev.mode === 'hosted_gateway' ? 'direct_llm' : prev.mode,
                             llmBaseUrl: preset.llmBaseUrl,
                             llmModel: preset.llmModel,
+                            llmVisionStatus: 'unknown',
                           }));
                           setTestResult(null);
-                          setNotice(`已填入「${preset.label}」地址与模型，粘贴你的 API Key 后保存即可。`);
+                          setNotice(`已填入「${preset.label}」地址与参考模型，贴入 API Key 后点「测试连接」即可自动验明识图能力。`);
                         }}
                         style={({ pressed }) => [
                           styles.presetChip,
@@ -229,7 +249,6 @@ export function ApiSettingsView({ onClose, onSaved }: ApiSettingsViewProps) {
                       >
                         <Text style={[styles.presetLabel, selected && styles.presetLabelActive]}>
                           {preset.label}
-                          {preset.supportsVision ? ' · 含识题' : ''}
                         </Text>
                       </Pressable>
                     );

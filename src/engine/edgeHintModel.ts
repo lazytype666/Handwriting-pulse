@@ -138,38 +138,71 @@ export class EdgeHintModelAdapter implements IEdgeHintModelAdapter {
     },
     ctx: EdgeHintContext,
   ): string {
-    const { solutionEntry, matchedStepIndex } = ctx;
+    const { solutionEntry, matchedStepIndex, recognizedLatex } = ctx;
+    const writtenSnippet = recognizedLatex?.trim()
+      ? `（结合你刚写出的 $${recognizedLatex.trim().slice(0, 36)}$）`
+      : '';
+
     if (solutionEntry && solutionEntry.steps.length > 0) {
       const idx =
         matchedStepIndex !== undefined && matchedStepIndex >= 0
           ? Math.min(matchedStepIndex, solutionEntry.steps.length - 1)
           : 0;
       const step = solutionEntry.steps[idx];
+      const nextStep = solutionEntry.steps[idx + 1];
+      const missingToks = (step?.expectedTokens ?? [])
+        .filter((t) => t.trim() && !(recognizedLatex ?? '').includes(t.trim()))
+        .slice(0, 3);
+      const missingText =
+        missingToks.length > 0 ? `，留意草稿中还缺少关键元素「${missingToks.join('、')}」` : '';
+
       if (params.level === 0 && step?.goalDescription) {
-        return `先自检第 ${idx + 1} 步「${step.goalDescription}」的符号与关键条件是否完整。`;
+        return `核对第 ${idx + 1} 步「${step.goalDescription}」${missingText || '的符号与边界条件'}。`;
       }
       if (params.level === 1 && step?.goalDescription) {
         if (params.style === 'step_decompose') {
-          return `先把当前目标拆小到这一步：尝试「${step.goalDescription}」。`;
+          return `当前在第 ${idx + 1} 步附近${writtenSnippet}，先把目标收窄到「${step.goalDescription}」${missingText}。`;
         }
         if (params.style === 'sanity_check') {
-          return `核对第 ${idx + 1} 步关键条件与特值是否匹配「${step.goalDescription}」。`;
+          return `结合当前草稿${writtenSnippet}，自检第 ${idx + 1} 步「${step.goalDescription}」的条件与特值是否自洽${missingText}。`;
         }
         if (params.style === 'concept_recall') {
-          return `回顾一下完成「${step.goalDescription}」通常依赖哪条核心定理或公式？`;
+          return `你正推到第 ${idx + 1} 步${writtenSnippet}：想一想完成「${step.goalDescription}」要用哪条核心定理或公式？`;
         }
-        return `当前推到第 ${idx + 1} 步附近了，试着围绕「${step.goalDescription}」找线索。`;
+        return `你目前推进到第 ${idx + 1}/${solutionEntry.steps.length} 步${writtenSnippet}，试着围绕「${step.goalDescription}」切入${missingText}。`;
       }
-      if (params.level === 2 && solutionEntry.steps[idx + 1]?.goalDescription) {
-        return `完成当前过渡后，下一步可以尝试「${solutionEntry.steps[idx + 1].goalDescription}」。`;
+      if (params.level === 2) {
+        if (step?.goalDescription && nextStep?.goalDescription) {
+          return `承接当前第 ${idx + 1} 步${writtenSnippet}：先补齐「${step.goalDescription}」${missingText}，紧接着就可以过渡到「${nextStep.goalDescription}」。`;
+        }
+        if (step?.goalDescription) {
+          return `当前可以直接落笔处理第 ${idx + 1} 步：按「${step.goalDescription}」写出过渡等式${missingText}。`;
+        }
+      }
+      if (params.level === 3) {
+        const rest = solutionEntry.steps
+          .slice(idx)
+          .map((s, k) => `${idx + k + 1}. ${s.goalDescription}`)
+          .join(' → ');
+        if (rest) {
+          return `从你当前第 ${idx + 1} 步往后的主干路线：${rest}（先按这条主线逐步化简，答案留给你自己算出来）。`;
+        }
       }
     }
 
     const q = params.question.trim();
     if (q) {
-      const matchedClue = EXTRA_MATH_CLUES.find(c => c.pattern.test(q));
-      if (matchedClue && params.level === 1) {
-        return `结合这道题的核心条件，先检查一下「${matchedClue.clue}」有没有用上？`;
+      const matchedClue = EXTRA_MATH_CLUES.find((c) => c.pattern.test(q));
+      if (matchedClue) {
+        if (params.level === 1) {
+          return `结合这道题与当前草稿${writtenSnippet}，先检查「${matchedClue.clue}」有没有用上？`;
+        }
+        if (params.level === 2) {
+          return `下一步可以围绕「${matchedClue.clue}」先把关键过渡式列出来${writtenSnippet}。`;
+        }
+        if (params.level === 3) {
+          return `主线建议：先按「${matchedClue.clue}」整理已知条件，再建立等式/不等式关系逐步化简求解。`;
+        }
       }
     }
 

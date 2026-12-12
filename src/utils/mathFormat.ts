@@ -211,6 +211,26 @@ const LATEX_SYMBOL_MAP: Record<string, string> = {
   parallel: '∥',
   mid: ' | ',
   degree: '°',
+  cong: '≅',
+  propto: '∝',
+  setminus: '∖',
+  therefore: '∴',
+  because: '∵',
+  langle: '⟨',
+  rangle: '⟩',
+  lg: 'lg',
+  cov: 'Cov',
+  var: 'Var',
+};
+
+const BLACKBOARD_MAP: Record<string, string> = {
+  R: 'ℝ',
+  N: 'ℕ',
+  Z: 'ℤ',
+  Q: 'ℚ',
+  C: 'ℂ',
+  E: '𝔼',
+  P: 'ℙ',
 };
 
 function toScript(text: string, table: Record<string, string>): string | null {
@@ -318,7 +338,7 @@ export function parseFormulaNodes(rawLatex: string): MathNode[] {
         const cmd = m[1];
         i += m[0].length;
 
-        if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac') {
+        if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac' || cmd === 'cfrac') {
           const g1 = readBracedGroup(src, i);
           const g2 = g1 ? readBracedGroup(src, g1.nextIdx) : null;
           if (g1 && g2) {
@@ -328,6 +348,44 @@ export function parseFormulaNodes(rawLatex: string): MathNode[] {
               den: parseFormulaNodes(g2.content),
             });
             i = g2.nextIdx;
+            continue;
+          }
+        }
+
+        if (cmd === 'binom' || cmd === 'dbinom' || cmd === 'tbinom') {
+          const g1 = readBracedGroup(src, i);
+          const g2 = g1 ? readBracedGroup(src, g1.nextIdx) : null;
+          if (g1 && g2) {
+            nodes.push({
+              kind: 'matrix',
+              left: '(',
+              right: ')',
+              rows: [[parseFormulaNodes(g1.content)], [parseFormulaNodes(g2.content)]],
+            });
+            i = g2.nextIdx;
+            continue;
+          }
+        }
+
+        if (cmd === 'mathbb') {
+          const g = readBracedGroup(src, i);
+          if (g) {
+            const mapped = g.content
+              .trim()
+              .split('')
+              .map((c) => BLACKBOARD_MAP[c] ?? c)
+              .join('');
+            pushText(mapped);
+            i = g.nextIdx;
+            continue;
+          }
+        }
+
+        if (cmd === 'operatorname' || cmd === 'mathcal' || cmd === 'underline') {
+          const g = readBracedGroup(src, i);
+          if (g) {
+            pushText(latexToReadableMath(g.content));
+            i = g.nextIdx;
             continue;
           }
         }

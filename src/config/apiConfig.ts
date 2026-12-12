@@ -2,21 +2,27 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { isLocalModelUrl, resolveChatEndpoint, resolveDevHostUrl } from '../hints/safety';
 
 const API_CONFIG_FILE = 'inkpulse-user-api-config.json';
-const TEST_TIMEOUT_MS = 12000;
+const TEST_TIMEOUT_MS = 14000;
 
-const MULTIMODAL_MODEL_RE =
-  /vl|vision|gemini|gpt-4|gpt-5|claude|qvq|multimodal|glm-4v|glm-4\.5v|glm-4\.6v|internvl|minicpm-v|step-1v|pixtral|omni/i;
+/** 32x32 合法白底红块 PNG，用于实测目标 API 是否支持 OpenAI vision image_url 识图协议 */
+const VISION_PROBE_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAPklEQVR42mP8//8/Ay0BEwONwagFA28BC6bQXU1Nso1Tvn59NA5GLRi1YNSCUQtGLRi1gBzAONqyG7WAYgAAhbMJOz7uEB0AAAAASUVORK5CYII=';
 
 export type ApiRoutingMode = 'auto' | 'direct_llm' | 'hosted_gateway';
+export type VisionCapabilityState = 'unknown' | 'supported' | 'unsupported';
 
 export interface UserApiConfig {
   mode: ApiRoutingMode;
   llmBaseUrl: string;
   llmApiKey: string;
   llmModel: string;
+  /** 主模型识图实测状态：绝不由模型名死规定，通过实际发送探针图片检测 */
+  llmVisionStatus: VisionCapabilityState;
   vlmBaseUrl: string;
   vlmApiKey: string;
   vlmModel: string;
+  /** 独立 VLM 识图实测状态 */
+  vlmVisionStatus: VisionCapabilityState;
   agentBackendUrl: string;
   edgeLlmUrl: string;
   edgeLlmModel: string;
@@ -29,7 +35,6 @@ export interface ApiProviderPreset {
   note: string;
   llmBaseUrl: string;
   llmModel: string;
-  supportsVision: boolean;
 }
 
 export interface EffectiveLlmConfig {
@@ -45,6 +50,8 @@ export interface EffectiveVlmConfig {
   model: string;
   isLocal: boolean;
   source: 'user' | 'env';
+  targetSlot: 'llm' | 'vlm' | 'env';
+  visionStatus: VisionCapabilityState;
 }
 
 export interface EffectiveEdgeLlmConfig {
@@ -53,10 +60,25 @@ export interface EffectiveEdgeLlmConfig {
   source: 'user' | 'env';
 }
 
+export interface ApiCapabilitySnapshot {
+  hostedGateway: boolean;
+  llmConfigured: boolean;
+  llmModel: string;
+  llmSource: 'user' | 'env' | null;
+  vlmDirectReady: boolean;
+  vlmModel: string;
+  vlmVisionStatus: VisionCapabilityState;
+  edgeConfigured: boolean;
+}
+
 export interface ApiConnectionTestResult {
   ok: boolean;
+  llmOk: boolean;
   latencyMs: number;
   targetLabel: string;
+  visionStatus: VisionCapabilityState;
+  vlmVisionStatus?: VisionCapabilityState;
+  visionDetail?: string;
   message: string;
 }
 
@@ -64,42 +86,37 @@ export const API_PROVIDER_PRESETS: ApiProviderPreset[] = [
   {
     id: 'dashscope_vl',
     label: '阿里百炼 (Qwen-VL)',
-    note: '一套 Key 同时支持拍照识题与解题图谱',
+    note: 'OpenAI 兼容多模态接口，点击测试自动验明识图能力',
     llmBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     llmModel: 'qwen-vl-max',
-    supportsVision: true,
   },
   {
     id: 'deepseek',
     label: 'DeepSeek',
-    note: '数学图谱预解与学情教练性价比高（识题可另填 VLM）',
+    note: '数学图谱与公式修复性价比高（测速自动检测是否支持识图）',
     llmBaseUrl: 'https://api.deepseek.com/v1',
     llmModel: 'deepseek-chat',
-    supportsVision: false,
   },
   {
     id: 'zhipu_vl',
-    label: '智谱 BigModel (GLM-4V)',
-    note: '多模态兼容，支持拍照识题与图谱预解',
+    label: '智谱 BigModel',
+    note: 'GLM 多模态兼容接口',
     llmBaseUrl: 'https://open.bigmodel.cn/api/paas/v4',
     llmModel: 'glm-4v-flash',
-    supportsVision: true,
   },
   {
     id: 'siliconflow_vl',
-    label: '硅基流动 (Qwen2.5-VL)',
-    note: 'OpenAI 兼容多模态接口',
+    label: '硅基流动',
+    note: 'OpenAI 兼容接口，可自定义任意模型名',
     llmBaseUrl: 'https://api.siliconflow.cn/v1',
     llmModel: 'Qwen/Qwen2.5-VL-72B-Instruct',
-    supportsVision: true,
   },
   {
     id: 'openai_compat',
     label: 'OpenAI / 兼容中转',
-    note: '标准 /v1 OpenAI 协议接口',
+    note: '标准 /v1 协议，点击测试自动探测识图能力',
     llmBaseUrl: 'https://api.openai.com/v1',
     llmModel: 'gpt-4o-mini',
-    supportsVision: true,
   },
 ];
 
@@ -109,9 +126,11 @@ export function createEmptyUserApiConfig(): UserApiConfig {
     llmBaseUrl: '',
     llmApiKey: '',
     llmModel: '',
+    llmVisionStatus: 'unknown',
     vlmBaseUrl: '',
     vlmApiKey: '',
     vlmModel: '',
+    vlmVisionStatus: 'unknown',
     agentBackendUrl: '',
     edgeLlmUrl: '',
     edgeLlmModel: '',
@@ -128,6 +147,10 @@ function cleanStr(raw: string | undefined): string {
   return (raw ?? '').trim();
 }
 
+function sanitizeVisionState(raw: unknown): VisionCapabilityState {
+  return raw === 'supported' || raw === 'unsupported' ? raw : 'unknown';
+}
+
 function sanitizeConfig(raw: Partial<UserApiConfig> | null | undefined): UserApiConfig {
   const empty = createEmptyUserApiConfig();
   if (!raw || typeof raw !== 'object') return empty;
@@ -140,9 +163,11 @@ function sanitizeConfig(raw: Partial<UserApiConfig> | null | undefined): UserApi
     llmBaseUrl: cleanStr(raw.llmBaseUrl),
     llmApiKey: cleanStr(raw.llmApiKey),
     llmModel: cleanStr(raw.llmModel),
+    llmVisionStatus: sanitizeVisionState(raw.llmVisionStatus),
     vlmBaseUrl: cleanStr(raw.vlmBaseUrl),
     vlmApiKey: cleanStr(raw.vlmApiKey),
     vlmModel: cleanStr(raw.vlmModel),
+    vlmVisionStatus: sanitizeVisionState(raw.vlmVisionStatus),
     agentBackendUrl: cleanStr(raw.agentBackendUrl),
     edgeLlmUrl: cleanStr(raw.edgeLlmUrl),
     edgeLlmModel: cleanStr(raw.edgeLlmModel),
@@ -160,7 +185,7 @@ function notifyListeners(): void {
     try {
       fn();
     } catch {
-      // 忽略单个监听回调异常
+      // 忽略单个监听异常
     }
   }
 }
@@ -170,7 +195,6 @@ function getConfigUri(): string | null {
   return dir ? dir + API_CONFIG_FILE : null;
 }
 
-/** 订阅客户端模型配置变更（用于在保存或清空 Key 后实时刷新 UI 状态） */
 export function subscribeApiConfig(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -178,12 +202,10 @@ export function subscribeApiConfig(listener: () => void): () => void {
   };
 }
 
-/** 获取当前已加载的客户端自定义配置副本（同步读取） */
 export function getUserApiConfig(): UserApiConfig {
   return { ...cachedConfig };
 }
 
-/** 启动时从本机应用私有目录加载用户已填 API 配置（仅保存在本机，不进入任何导出或遥测） */
 export async function bootstrapUserApiConfig(): Promise<UserApiConfig> {
   if (hydrated) return getUserApiConfig();
   if (hydratingPromise) return hydratingPromise;
@@ -214,7 +236,18 @@ export async function bootstrapUserApiConfig(): Promise<UserApiConfig> {
   }
 }
 
-/** 保存用户在客户端填写的 API Key 与模型配置，立即对全链路生效 */
+async function persistCurrentConfig(): Promise<void> {
+  const uri = getConfigUri();
+  if (!uri) return;
+  const part = uri + '.part';
+  try {
+    await FileSystem.writeAsStringAsync(part, JSON.stringify(cachedConfig));
+    await FileSystem.moveAsync({ from: part, to: uri });
+  } catch {
+    await FileSystem.deleteAsync(part, { idempotent: true }).catch(() => {});
+  }
+}
+
 export async function saveUserApiConfig(next: Partial<UserApiConfig>): Promise<UserApiConfig> {
   const merged = sanitizeConfig({
     ...cachedConfig,
@@ -223,22 +256,27 @@ export async function saveUserApiConfig(next: Partial<UserApiConfig>): Promise<U
   });
   cachedConfig = merged;
   hydrated = true;
-
-  const uri = getConfigUri();
-  if (uri) {
-    const part = uri + '.part';
-    try {
-      await FileSystem.writeAsStringAsync(part, JSON.stringify(merged));
-      await FileSystem.moveAsync({ from: part, to: uri });
-    } catch {
-      await FileSystem.deleteAsync(part, { idempotent: true }).catch(() => {});
-    }
-  }
+  await persistCurrentConfig();
   notifyListeners();
   return getUserApiConfig();
 }
 
-/** 清空客户端自定义配置，回退至打包环境变量或纯离线模式 */
+/** 运行时在真实识题或探测完成后记录该接口的识图能力结论，无需死规定模型名称 */
+export async function markRuntimeVisionCapability(
+  slot: 'llm' | 'vlm',
+  status: VisionCapabilityState,
+): Promise<void> {
+  if (slot === 'llm' && cachedConfig.llmVisionStatus === status) return;
+  if (slot === 'vlm' && cachedConfig.vlmVisionStatus === status) return;
+  cachedConfig = {
+    ...cachedConfig,
+    ...(slot === 'llm' ? { llmVisionStatus: status } : { vlmVisionStatus: status }),
+    updatedAt: Date.now(),
+  };
+  await persistCurrentConfig();
+  notifyListeners();
+}
+
 export async function clearUserApiConfig(): Promise<UserApiConfig> {
   cachedConfig = createEmptyUserApiConfig();
   hydrated = true;
@@ -250,7 +288,6 @@ export async function clearUserApiConfig(): Promise<UserApiConfig> {
   return getUserApiConfig();
 }
 
-/** 判断用户是否已在客户端界面填入了自定义配置 */
 export function hasUserCustomApiConfig(): boolean {
   const c = cachedConfig;
   return Boolean(
@@ -266,7 +303,6 @@ export function hasUserCustomApiConfig(): boolean {
   );
 }
 
-/** 读取打包期环境变量现状（用于设置页给用户展示当前是否带有默认配置，不暴露明文 Key） */
 export function getEnvApiSummary(): {
   hasEnvBackend: boolean;
   envBackendUrl: string;
@@ -286,12 +322,11 @@ export function getEnvApiSummary(): {
     envBackendUrl: envBackend,
     hasEnvLlm: Boolean(envLlmBase && envLlmKey && envLlmModel),
     envLlmModel,
-    hasEnvVlm: Boolean(envVlmModel || (envLlmKey && MULTIMODAL_MODEL_RE.test(envLlmModel))),
+    hasEnvVlm: Boolean(envVlmModel),
     hasEnvEdge: Boolean(envEdge),
   };
 }
 
-/** 统一解析生效中的托管后端基地址（若用户强制切换为“直连我的 API Key”，则主动跳过托管后端） */
 export function getEffectiveAgentBackendUrl(override?: UserApiConfig): string | null {
   const c = override ?? cachedConfig;
   if (c.mode === 'direct_llm') return null;
@@ -301,7 +336,6 @@ export function getEffectiveAgentBackendUrl(override?: UserApiConfig): string | 
   return envUrl || null;
 }
 
-/** 统一解析生效中的商用/自定义 OpenAI 兼容 LLM 配置（客户端整组填写优先，绝不混拼不同来源的 URL 与 Key） */
 export function getEffectiveLlmConfig(override?: UserApiConfig): EffectiveLlmConfig | null {
   const c = override ?? cachedConfig;
   const userBase = cleanUrl(c.llmBaseUrl);
@@ -335,7 +369,11 @@ export function getEffectiveLlmConfig(override?: UserApiConfig): EffectiveLlmCon
   };
 }
 
-/** 统一解析生效中的多模态视觉识题（VLM）端点：支持单独 VLM 配置或自动复用同来源多模态 LLM 配置 */
+/**
+ * 统一解析生效中的识图（VLM）端点：
+ * - 不再凭模型名称硬编码猜多模态，而是依据实测探测状态（supported / unknown 允许实测，仅实测 unsupported 时跳过直传图片）
+ * - 优先级：独立 VLM 配置 > 主 LLM 配置（只要未被实测判定不支持图片） > 环境变量 VLM/LLM。
+ */
 export function getEffectiveVlmConfig(override?: UserApiConfig): EffectiveVlmConfig | null {
   const c = override ?? cachedConfig;
 
@@ -347,8 +385,8 @@ export function getEffectiveVlmConfig(override?: UserApiConfig): EffectiveVlmCon
   const userLlmKey = cleanStr(c.llmApiKey);
   const userLlmModel = cleanStr(c.llmModel);
 
-  // 1) 用户显式填写了独立 VLM 配置（未填地址或 Key 时可复用用户自己的主 LLM 配置）
-  if (userVlmBase || userVlmKey || userVlmModel) {
+  // 1) 用户在高级区填写了独立 VLM
+  if ((userVlmBase || userVlmKey || userVlmModel) && c.vlmVisionStatus !== 'unsupported') {
     const base = userVlmBase || userLlmBase;
     const apiKey = userVlmKey || userLlmKey;
     const model = userVlmModel;
@@ -361,13 +399,15 @@ export function getEffectiveVlmConfig(override?: UserApiConfig): EffectiveVlmCon
           model,
           isLocal,
           source: 'user',
+          targetSlot: 'vlm',
+          visionStatus: c.vlmVisionStatus,
         };
       }
     }
   }
 
-  // 2) 用户填写的主 LLM 本身支持多模态（如 qwen-vl-max / glm-4v-flash / gpt-4o-mini）
-  if (userLlmBase && userLlmModel && MULTIMODAL_MODEL_RE.test(userLlmModel)) {
+  // 2) 用户填写了主 LLM 且未被实测判定为不支持识图（无论模型叫什么名字，均支持实测验证）
+  if (userLlmBase && userLlmModel && c.llmVisionStatus !== 'unsupported') {
     const isLocal = isLocalModelUrl(userLlmBase);
     if (isLocal || userLlmKey) {
       return {
@@ -376,16 +416,17 @@ export function getEffectiveVlmConfig(override?: UserApiConfig): EffectiveVlmCon
         model: userLlmModel,
         isLocal,
         source: 'user',
+        targetSlot: 'llm',
+        visionStatus: c.llmVisionStatus,
       };
     }
   }
 
-  // 若用户在“直连我的 Key”模式下仅填了纯文本模型且未另配 VLM，则不混用打包环境变量里的第三方 VLM
   if (c.mode === 'direct_llm' && (userLlmBase || userLlmKey || userLlmModel)) {
     return null;
   }
 
-  // 3) 回退至打包期环境变量（独立 VLM > 多模态主 LLM > 局域网本地模型）
+  // 3) 打包期环境变量回退
   const envVlmBase = cleanUrl(process.env.EXPO_PUBLIC_VLM_BASE_URL);
   const envVlmKey = cleanStr(process.env.EXPO_PUBLIC_VLM_API_KEY);
   const envVlmModel = cleanStr(process.env.EXPO_PUBLIC_VLM_MODEL);
@@ -395,12 +436,9 @@ export function getEffectiveVlmConfig(override?: UserApiConfig): EffectiveVlmCon
   const envLlmModel = cleanStr(process.env.EXPO_PUBLIC_LLM_MODEL);
 
   const edgeBase = cleanUrl(c.edgeLlmUrl) || cleanUrl(process.env.EXPO_PUBLIC_EDGE_LLM_URL);
-
   const base = envVlmBase || envLlmBase || edgeBase;
   const apiKey = envVlmKey || envLlmKey;
-  const model =
-    envVlmModel ||
-    (envLlmModel && MULTIMODAL_MODEL_RE.test(envLlmModel) ? envLlmModel : '');
+  const model = envVlmModel || envLlmModel;
 
   if (!base || !model) return null;
   const isLocal = isLocalModelUrl(base);
@@ -412,10 +450,11 @@ export function getEffectiveVlmConfig(override?: UserApiConfig): EffectiveVlmCon
     model,
     isLocal,
     source: 'env',
+    targetSlot: 'env',
+    visionStatus: 'unknown',
   };
 }
 
-/** 统一解析局域网/本机端侧小模型配置（如 Ollama qwen2-math:1.5b） */
 export function getEffectiveEdgeLlmConfig(override?: UserApiConfig): EffectiveEdgeLlmConfig | null {
   const c = override ?? cachedConfig;
   const userBase = cleanUrl(c.edgeLlmUrl);
@@ -436,7 +475,24 @@ export function getEffectiveEdgeLlmConfig(override?: UserApiConfig): EffectiveEd
   };
 }
 
-/** 面向前端顶栏与设置页的简明当前路由摘要 */
+/** 供题干页、设置页实时展示的完整能力快照（绝不把已配好的文本 LLM 误报成“尚未配置 API Key”） */
+export function getApiCapabilitySnapshot(override?: UserApiConfig): ApiCapabilitySnapshot {
+  const hostedGateway = getEffectiveAgentBackendUrl(override) !== null;
+  const llm = getEffectiveLlmConfig(override);
+  const vlm = getEffectiveVlmConfig(override);
+  const edge = getEffectiveEdgeLlmConfig(override);
+  return {
+    hostedGateway,
+    llmConfigured: llm !== null,
+    llmModel: llm?.model ?? '',
+    llmSource: llm?.source ?? null,
+    vlmDirectReady: hostedGateway || vlm !== null,
+    vlmModel: vlm?.model ?? '',
+    vlmVisionStatus: vlm?.visionStatus ?? (llm ? (override ?? cachedConfig).llmVisionStatus : 'unknown'),
+    edgeConfigured: edge !== null,
+  };
+}
+
 export function getActiveApiStatusSummary(): {
   kind: 'hosted' | 'user_llm' | 'env_llm' | 'edge' | 'offline';
   label: string;
@@ -447,9 +503,18 @@ export function getActiveApiStatusSummary(): {
   }
   const llm = getEffectiveLlmConfig();
   if (llm) {
+    const vFlag =
+      cachedConfig.llmVisionStatus === 'supported'
+        ? ' · 支持识图'
+        : cachedConfig.llmVisionStatus === 'unsupported'
+          ? ' · 纯文本'
+          : '';
     return {
       kind: llm.source === 'user' ? 'user_llm' : 'env_llm',
-      label: llm.source === 'user' ? `自填 Key (${llm.model})` : `内置 Key (${llm.model})`,
+      label:
+        llm.source === 'user'
+          ? `自填 Key (${llm.model}${vFlag})`
+          : `内置 Key (${llm.model})`,
     };
   }
   const edge = getEffectiveEdgeLlmConfig();
@@ -459,7 +524,104 @@ export function getActiveApiStatusSummary(): {
   return { kind: 'offline', label: '纯离线模式' };
 }
 
-/** 在「模型设置」页点击测试连通性：支持自检托管后端 /health 或商用 OpenAI 兼容模型 1-token 握手 */
+/** 判断 HTTP 错误是否明确表示当前模型/接口不支持图片多模态输入 */
+export function isVisionUnsupportedError(status: number, errorBody: string): boolean {
+  if (status === 400 || status === 422 || status === 415) {
+    const low = errorBody.toLowerCase();
+    if (
+      /image_url|image|vision|multimodal|media|content.*string|expected.*string|unknown variant|unsupported.*type|invalid.*content|does not support|not support/i.test(
+        low,
+      )
+    ) {
+      return true;
+    }
+    // 某些 OpenAI 兼容纯文本网关在收到数组形式 content 时只报 invalid request / deserialize error
+    if (/deserialize|parse|schema|messages\[0\]\.content/i.test(low)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 对任意 OpenAI 兼容模型实发一张 32x32 探针图，实测其是否真正具备识图能力 */
+export async function probeVisionEndpoint(params: {
+  base: string;
+  apiKey?: string;
+  model: string;
+  isLocal: boolean;
+  timeoutMs?: number;
+}): Promise<{ status: VisionCapabilityState; detail: string; latencyMs: number }> {
+  const startedAt = Date.now();
+  const endpoint = resolveChatEndpoint(params.base, params.isLocal);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? TEST_TIMEOUT_MS);
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (params.apiKey) headers.Authorization = `Bearer ${params.apiKey}`;
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      signal: controller.signal,
+      headers,
+      body: JSON.stringify({
+        model: params.model,
+        stream: false,
+        temperature: 0,
+        max_tokens: 16,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '能否看到这张测试图片的主颜色？只回复一个词。' },
+              { type: 'image_url', image_url: { url: VISION_PROBE_DATA_URL } },
+            ],
+          },
+        ],
+      }),
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (resp.ok) {
+      const data = (await resp.json().catch(() => null)) as {
+        choices?: Array<{ message?: { content?: unknown } }>;
+      } | null;
+      const content = data?.choices?.[0]?.message?.content;
+      const text = typeof content === 'string' ? content.trim() : '';
+      return {
+        status: 'supported',
+        latencyMs,
+        detail: text
+          ? `实测支持直接识图（${latencyMs} ms，识别返回“${text.slice(0, 12)}”）`
+          : `实测支持直接识图（${latencyMs} ms）`,
+      };
+    }
+    const errText = await resp.text().catch(() => '');
+    if (isVisionUnsupportedError(resp.status, errText)) {
+      return {
+        status: 'unsupported',
+        latencyMs,
+        detail: `实测不支持图片输入（HTTP ${resp.status}），拍照将自动走本机离线 OCR + 该模型 LaTeX 修复`,
+      };
+    }
+    return {
+      status: 'unknown',
+      latencyMs,
+      detail: `识图探测返回 HTTP ${resp.status}，将在首次拍照时再次确认`,
+    };
+  } catch (error) {
+    const latencyMs = Date.now() - startedAt;
+    return {
+      status: 'unknown',
+      latencyMs,
+      detail:
+        error instanceof Error && error.name === 'AbortError'
+          ? '识图探测超时，将在首次拍照时自动检测'
+          : '识图探测网络波动，将在首次拍照时自动检测',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 一键测试连通性 + 实测多模态识图能力 */
 export async function testApiConnection(
   draft: UserApiConfig,
   target: 'auto' | 'llm' | 'backend' = 'auto',
@@ -480,8 +642,10 @@ export async function testApiConnection(
       if (!backendUrl) {
         return {
           ok: false,
+          llmOk: false,
           latencyMs: 0,
           targetLabel: '托管后端',
+          visionStatus: 'unknown',
           message: '尚未填写托管后端地址。',
         };
       }
@@ -493,15 +657,20 @@ export async function testApiConnection(
       if (!resp.ok) {
         return {
           ok: false,
+          llmOk: false,
           latencyMs,
           targetLabel: backendUrl,
+          visionStatus: 'unknown',
           message: `后端返回 HTTP ${resp.status}，请核对地址或服务是否已启动。`,
         };
       }
       return {
         ok: true,
+        llmOk: true,
         latencyMs,
         targetLabel: backendUrl,
+        visionStatus: 'supported',
+        visionDetail: '托管后端已就绪，拍照识题与解题图谱统一走服务端代理。',
         message: `托管后端握手成功（${latencyMs} ms），可直接复用共享题谱缓存与云端学情同步。`,
       };
     }
@@ -509,8 +678,10 @@ export async function testApiConnection(
     if (!llmCfg) {
       return {
         ok: false,
+        llmOk: false,
         latencyMs: 0,
         targetLabel: '自定义模型',
+        visionStatus: 'unknown',
         message: '请完整填写接口地址（Base URL）、API Key 和模型名称后再测试。',
       };
     }
@@ -518,9 +689,7 @@ export async function testApiConnection(
     const isLocal = isLocalModelUrl(llmCfg.base);
     const endpoint = resolveChatEndpoint(llmCfg.base, isLocal);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (llmCfg.apiKey) {
-      headers.Authorization = `Bearer ${llmCfg.apiKey}`;
-    }
+    if (llmCfg.apiKey) headers.Authorization = `Bearer ${llmCfg.apiKey}`;
 
     const resp = await fetch(endpoint, {
       method: 'POST',
@@ -547,28 +716,58 @@ export async function testApiConnection(
       }
       return {
         ok: false,
+        llmOk: false,
         latencyMs,
         targetLabel: llmCfg.model,
+        visionStatus: 'unknown',
         message: detail,
       };
     }
 
-    const vlmOk = Boolean(getEffectiveVlmConfig(sanitized));
+    // 文本推理通过后，立刻实发探针图实测主模型识图能力
+    const mainVision = await probeVisionEndpoint({
+      base: llmCfg.base,
+      apiKey: llmCfg.apiKey || undefined,
+      model: llmCfg.model,
+      isLocal,
+    });
+
+    // 若高级区另配了独立 VLM，也顺带实测
+    let extraVlmStatus: VisionCapabilityState | undefined;
+    let extraVisionNote = '';
+    const vlmModel = cleanStr(sanitized.vlmModel);
+    if (vlmModel) {
+      const vlmBase = cleanUrl(sanitized.vlmBaseUrl) || llmCfg.base;
+      const vlmKey = cleanStr(sanitized.vlmApiKey) || llmCfg.apiKey;
+      const vlmProbe = await probeVisionEndpoint({
+        base: vlmBase,
+        apiKey: vlmKey || undefined,
+        model: vlmModel,
+        isLocal: isLocalModelUrl(vlmBase),
+      });
+      extraVlmStatus = vlmProbe.status;
+      extraVisionNote = `\n独立识图模型（${vlmModel}）：${vlmProbe.detail}`;
+    }
+
     return {
       ok: true,
+      llmOk: true,
       latencyMs,
       targetLabel: llmCfg.model,
-      message: `模型连通成功（${latencyMs} ms · ${llmCfg.model}）${
-        vlmOk ? '，且支持拍照识题（VLM）与解题图谱编译。' : '，可用于解题图谱与学情诊断（如需拍照识题可在下方补充多模态 VLM 模型）。'
-      }`,
+      visionStatus: mainVision.status,
+      vlmVisionStatus: extraVlmStatus,
+      visionDetail: mainVision.detail + extraVisionNote,
+      message: `文本推理连通成功（${latencyMs} ms · ${llmCfg.model}）\n识图实测：${mainVision.detail}${extraVisionNote}`,
     };
   } catch (error) {
     const latencyMs = Date.now() - startedAt;
     const isAbort = error instanceof Error && error.name === 'AbortError';
     return {
       ok: false,
+      llmOk: false,
       latencyMs,
       targetLabel: shouldTestBackend ? backendUrl || '托管后端' : llmCfg?.model || '自定义模型',
+      visionStatus: 'unknown',
       message: isAbort
         ? `连接超时（>${Math.round(TEST_TIMEOUT_MS / 1000)} 秒），请检查手机网络或接口地址可达性。`
         : `网络请求失败：${error instanceof Error ? error.message : '请检查地址格式与网络'}`,

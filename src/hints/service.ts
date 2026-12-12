@@ -3,6 +3,7 @@ import type { HintStyle } from '../engine/personalizedPolicy';
 import { getOfflineStyledHint } from '../engine/solutionCache';
 import type { StallType } from '../stalls';
 import {
+  filterSafeHintText,
   levelInstructions,
   readHintFromCompletion,
   resolveChatEndpoint,
@@ -23,7 +24,16 @@ export interface HintRequest {
   style?: HintStyle;
   recognizedLatex?: string;
   matchedStepIndex?: number;
+  totalSteps?: number;
+  stepProgress?: number;
+  anchorGap?: number;
+  strokeCount?: number;
+  currentStepGoal?: string;
+  nextStepGoal?: string;
+  remainingStepGoals?: string[];
+  missingExpectedTokens?: string[];
   pitfallWarning?: string;
+  sealedFinalAnswer?: string;
 }
 
 export interface HintResult {
@@ -40,8 +50,6 @@ function offlineHint({ type, level, style }: HintRequest): HintResult {
   };
 }
 
-// 平台自带的 fetch 直接调用 OpenAI 兼容服务；仅传题干和事件摘要，不传轨迹。
-// Expo 在打包时只对 process.env.EXPO_PUBLIC_* 的静态点访问执行替换。
 export async function getHint(request: HintRequest, signal?: AbortSignal): Promise<HintResult> {
   const fallback = offlineHint(request);
   const llmCfg = getEffectiveLlmConfig();
@@ -51,7 +59,7 @@ export async function getHint(request: HintRequest, signal?: AbortSignal): Promi
   const endpoint = resolveChatEndpoint(base, false);
   const controller = new AbortController();
   const abort = () => controller.abort();
-  const deadline = new Promise<HintResult>(resolve => {
+  const deadline = new Promise<HintResult>((resolve) => {
     controller.signal.addEventListener('abort', () => resolve(fallback), { once: true });
   });
   signal?.addEventListener('abort', abort);
@@ -62,8 +70,35 @@ export async function getHint(request: HintRequest, signal?: AbortSignal): Promi
         ? '停顿涂改'
         : request.type === 'speed_drop'
           ? '速度骤降'
-          : '长时阻滞';
-    // 将响应体读取也纳入八秒时限。部分 fetch 实现在响应头到达后仍可能挂起。
+          : '推导停滞';
+
+    const payload: Record<string, unknown> = {
+      题干: question,
+      卡壳表现: triggerText,
+      已书写笔画数: request.strokeCount ?? 0,
+      ...(request.recognizedLatex
+        ? { 学生当前手写识别算式: request.recognizedLatex }
+        : { 学生当前草稿状态: (request.strokeCount ?? 0) > 0 ? '已有少量草稿但尚未形成完整公式' : '尚未落笔' }),
+      ...(request.matchedStepIndex !== undefined && request.matchedStepIndex >= 0
+        ? {
+            当前匹配步骤: `第 ${request.matchedStepIndex + 1} / ${request.totalSteps ?? '?'} 步`,
+            步骤推进度百分比: Math.round((request.stepProgress ?? 0) * 100),
+          }
+        : {}),
+      ...(request.currentStepGoal ? { 当前步骤目标: request.currentStepGoal } : {}),
+      ...(request.nextStepGoal ? { 下一步过渡目标: request.nextStepGoal } : {}),
+      ...(request.level === 3 && request.remainingStepGoals?.length
+        ? { 剩余参考步骤路线: request.remainingStepGoals }
+        : {}),
+      ...(request.missingExpectedTokens?.length
+        ? { 当前草稿疑似缺失的关键符号: request.missingExpectedTokens }
+        : {}),
+      ...(request.pitfallWarning ? { 疑似触发易错陷阱: request.pitfallWarning } : {}),
+      目标层级: 'L' + request.level,
+      层级要求: levelInstructions[request.level],
+      ...(request.style ? { 风格要求: styleInstructions[request.style] } : {}),
+    };
+
     const completion = async (): Promise<HintResult> => {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (key) headers.Authorization = 'Bearer ' + key;
@@ -74,30 +109,18 @@ export async function getHint(request: HintRequest, signal?: AbortSignal): Promi
         body: JSON.stringify({
           model,
           stream: false,
+          temperature: 0.25,
+          max_tokens: request.level === 3 ? 280 : 180,
           messages: [
             { role: 'system', content: systemMessage },
-            {
-              role: 'user',
-              content: JSON.stringify({
-                题干: question,
-                触发类型: triggerText,
-                停顿时长毫秒: request.type === 'pause_erase' ? request.durationMs : 0,
-                减速持续毫秒: request.type === 'speed_drop' ? request.durationMs : 0,
-                目标层级: 'L' + request.level,
-                提示要求: levelInstructions[request.level],
-                ...(request.style ? { 风格要求: styleInstructions[request.style] } : {}),
-                ...(request.recognizedLatex ? { 局部识别算式: request.recognizedLatex } : {}),
-                ...(request.matchedStepIndex !== undefined && request.matchedStepIndex >= 0
-                  ? { 疑卡步骤序号: request.matchedStepIndex + 1 }
-                  : {}),
-              }),
-            },
+            { role: 'user', content: JSON.stringify(payload) },
           ],
         }),
       });
       if (!response.ok) return fallback;
-      const hint = readHintFromCompletion((await response.json()) as CompletionResponse);
-      return hint ? { source: 'online', style: request.style, text: hint } : fallback;
+      const rawHint = readHintFromCompletion((await response.json()) as CompletionResponse);
+      const safeHint = filterSafeHintText(rawHint, request.sealedFinalAnswer);
+      return safeHint ? { source: 'online', style: request.style, text: safeHint } : fallback;
     };
     return await Promise.race([completion(), deadline]);
   } catch {

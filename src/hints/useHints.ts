@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getEffectiveLlmConfig } from '../config/apiConfig';
 import type { HandwritingPulseEngine, HintStyle } from '../engine';
 import { getHint, type HintLevel, type HintRequest } from './service';
 
@@ -10,9 +11,13 @@ export interface CurrentHint {
   source: 'loading' | 'online' | 'offline' | 'cache';
   style?: HintStyle;
   text: string;
+  stepTag?: string;
+  upgrading?: boolean;
 }
 
-const DISPLAY_MS = 8000;
+// 提示框在用户停笔思考时保持稳定不再 8 秒反复闪烁；用户一开始书写即自动消失，仅保底 60 秒自动收起
+const SAFETY_AUTO_HIDE_MS = 60000;
+const AUTO_RETRIGGER_COOLDOWN_MS = 12000;
 
 export function useHints(
   question: string,
@@ -20,8 +25,18 @@ export function useHints(
   onFeedbackRecorded?: () => void,
 ) {
   const [current, setCurrent] = useState<CurrentHint | null>(null);
+  const currentRef = useRef<CurrentHint | null>(null);
   const active = useRef<{ request: HintRequest; controller: AbortController } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastDismissAtRef = useRef<number>(0);
+  const stepHintCacheRef = useRef<Map<string, { text: string; source: 'online' | 'offline' | 'cache' }>>(
+    new Map(),
+  );
+
+  const updateCurrent = useCallback((next: CurrentHint | null) => {
+    currentRef.current = next;
+    setCurrent(next);
+  }, []);
 
   const clear = useCallback(() => {
     active.current?.controller.abort();
@@ -31,31 +46,43 @@ export function useHints(
 
   const dismiss = useCallback(() => {
     clear();
-    setCurrent(null);
+    lastDismissAtRef.current = Date.now();
+    updateCurrent(null);
     if (engine) {
       const entry = engine.recordExplicitFeedback('dismiss');
       if (entry) onFeedbackRecorded?.();
     }
-  }, [clear, engine, onFeedbackRecorded]);
+  }, [clear, engine, onFeedbackRecorded, updateCurrent]);
 
   const dismissWithThinking = useCallback(() => {
     clear();
-    setCurrent(null);
+    lastDismissAtRef.current = Date.now();
+    updateCurrent(null);
     if (engine) {
       const entry = engine.recordExplicitFeedback('thinking');
       if (entry) onFeedbackRecorded?.();
     }
-  }, [clear, engine, onFeedbackRecorded]);
+  }, [clear, engine, onFeedbackRecorded, updateCurrent]);
 
-  // 换题时清空当前提示但不算作用户负反馈
+  /** 用户重新落笔书写时自动收起提示框：不算负反馈，保留隐式正向恢复观测 */
+  const dismissOnWriteStart = useCallback(() => {
+    if (!currentRef.current) return;
+    clear();
+    lastDismissAtRef.current = Date.now();
+    updateCurrent(null);
+  }, [clear, updateCurrent]);
+
+  // 换题时清空当前提示与步骤级提示缓存
   useEffect(() => {
     clear();
-    setCurrent(null);
+    stepHintCacheRef.current.clear();
+    lastDismissAtRef.current = 0;
+    updateCurrent(null);
     return clear;
-  }, [question, clear]);
+  }, [question, clear, updateCurrent]);
 
   const show = useCallback(
-    (request: HintRequest) => {
+    (request: HintRequest, keepPreviousWhileLoading = false) => {
       clear();
       const controller = new AbortController();
       const style = engine ? engine.selectStyleForStall(request.type, request.style) : request.style;
@@ -64,30 +91,114 @@ export function useHints(
       active.current = { request: enriched, controller };
       const { type, level } = enriched;
 
+      const stepTag =
+        enriched.matchedStepIndex !== undefined && enriched.matchedStepIndex >= 0
+          ? `第 ${enriched.matchedStepIndex + 1}/${enriched.totalSteps ?? '?'} 步`
+          : undefined;
+
       const scheduleAutoHide = (resolvedStyle?: HintStyle) => {
         if (engine && resolvedStyle) engine.beginHintObservation(resolvedStyle);
+        clearTimeout(timer.current);
         timer.current = setTimeout(() => {
           clear();
-          setCurrent(null);
-        }, DISPLAY_MS);
+          lastDismissAtRef.current = Date.now();
+          updateCurrent(null);
+        }, SAFETY_AUTO_HIDE_MS);
       };
 
-      // 1. 若解题图谱缓存已命中，毫秒级直接弹出
-      if (engine && style && enriched.question.trim()) {
+      const stepCacheKey = [
+        enriched.question.trim().slice(0, 64),
+        enriched.matchedStepIndex ?? -1,
+        (enriched.recognizedLatex ?? '').slice(0, 24),
+        level,
+        style ?? 'default',
+      ].join('|');
+
+      // 1. 命中当前笔迹与步骤对应的精准缓存 -> 零闪烁秒出
+      const memoHit = stepHintCacheRef.current.get(stepCacheKey);
+      if (memoHit) {
+        updateCurrent({ level, type, source: memoHit.source, style, text: memoHit.text, stepTag });
+        scheduleAutoHide(style);
+        return;
+      }
+
+      // 2. 若命中明确的当前易错陷阱预警且处于 L0/L1 -> 立即靶向弹出
+      if ((level === 0 || level === 1) && enriched.pitfallWarning) {
+        updateCurrent({
+          level,
+          type,
+          source: 'cache',
+          style,
+          text: enriched.pitfallWarning,
+          stepTag,
+        });
+        scheduleAutoHide(style);
+        return;
+      }
+
+      const hasOnlineLlm = getEffectiveLlmConfig() !== null;
+      const hasLiveWriting = (enriched.strokeCount ?? 0) > 0 || Boolean(enriched.recognizedLatex);
+
+      // 3. 若尚未落笔且离线/无在线模型，或预热图谱命中且无在线定向需求，先查缓存或本地步骤合成
+      if (!hasOnlineLlm && engine && style && enriched.question.trim()) {
+        void engine
+          .tryEdgeAdapterHint({
+            question: enriched.question,
+            type,
+            level,
+            durationMs: enriched.durationMs,
+            style,
+          })
+          .then((edgeText) => {
+            if (active.current?.controller !== controller) return;
+            const text =
+              edgeText ||
+              engine.lookupCachedHint(enriched.question, level, style) ||
+              engine.getOfflineHintText(type, level, style);
+            stepHintCacheRef.current.set(stepCacheKey, { text, source: 'offline' });
+            updateCurrent({ level, type, source: 'offline', style, text, stepTag });
+            scheduleAutoHide(style);
+          });
+        return;
+      }
+
+      // 4. 在线 LLM 可用：若已有笔迹或点击逐级深入，始终带上当前笔迹与步骤上下文动态请求定向提示
+      //    升级层级时保持卡片内容平稳过渡（不闪白、不跳动）
+      if (keepPreviousWhileLoading && currentRef.current) {
+        updateCurrent({
+          ...currentRef.current,
+          upgrading: true,
+        });
+      } else if (!hasLiveWriting && engine && style && enriched.question.trim()) {
         const cached = engine.lookupCachedHint(enriched.question, level, style);
         if (cached) {
-          setCurrent({ level, type, source: 'cache', style, text: cached });
+          updateCurrent({ level, type, source: 'cache', style, text: cached, stepTag });
           scheduleAutoHide(style);
           return;
         }
+        updateCurrent({
+          level,
+          type,
+          source: 'loading',
+          style,
+          text: '正在结合你的当前草稿准备提示…',
+          stepTag,
+        });
+      } else {
+        updateCurrent({
+          level,
+          type,
+          source: 'loading',
+          style,
+          text: '正在结合你当前写出的步骤生成针对性提示…',
+          stepTag,
+        });
       }
 
-      setCurrent({ level, type, source: 'loading', style, text: '正在准备提示…' });
-      void getHint(enriched, controller.signal).then(async result => {
+      void getHint(enriched, controller.signal).then(async (result) => {
         if (active.current?.controller !== controller) return;
         let finalResult = result;
 
-        // 2. 若在线请求降级而端侧推理适配器就绪，则尝试由端侧模型兜底生成
         if (finalResult.source === 'offline' && engine && style && enriched.question.trim()) {
           const edgeText = await engine.tryEdgeAdapterHint({
             question: enriched.question,
@@ -104,16 +215,30 @@ export function useHints(
           engine.cacheOnlineHint(enriched.question, level, style, finalResult.text);
         }
 
-        setCurrent({ level, type, ...finalResult });
+        stepHintCacheRef.current.set(stepCacheKey, {
+          text: finalResult.text,
+          source: finalResult.source,
+        });
+        updateCurrent({ level, type, ...finalResult, stepTag, upgrading: false });
         scheduleAutoHide(finalResult.style ?? style);
       });
     },
-    [clear, engine],
+    [clear, engine, updateCurrent],
   );
 
   const trigger = useCallback(
-    ({ type, durationMs }: TriggerEvent, preferredStyle?: HintStyle, initialLevel: HintLevel = 1) => {
-      show({ question, type, durationMs, level: initialLevel, style: preferredStyle });
+    (
+      { type, durationMs }: TriggerEvent,
+      preferredStyle?: HintStyle,
+      initialLevel: HintLevel = 1,
+      force = false,
+    ) => {
+      // 防闪烁硬锁：非用户主动点击时，若当前已有提示卡展示或刚收起不足 12 秒，直接忽略重复触发
+      if (!force) {
+        if (currentRef.current !== null) return;
+        if (Date.now() - lastDismissAtRef.current < AUTO_RETRIGGER_COOLDOWN_MS) return;
+      }
+      show({ question, type, durationMs, level: initialLevel, style: preferredStyle }, false);
     },
     [question, show],
   );
@@ -127,9 +252,9 @@ export function useHints(
       }
       const nextLevel: HintLevel =
         previous.level === 0 ? 1 : previous.level === 1 ? 2 : 3;
-      show({ ...previous, level: nextLevel });
+      show({ ...previous, level: nextLevel }, true);
     }
   }, [engine, onFeedbackRecorded, show]);
 
-  return { current, trigger, advance, dismiss, dismissWithThinking };
+  return { current, trigger, advance, dismiss, dismissWithThinking, dismissOnWriteStart };
 }

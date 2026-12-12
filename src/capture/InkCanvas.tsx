@@ -38,17 +38,37 @@ export interface InkCanvasHandle {
   clear(): Promise<void>;
 }
 
+interface SavedPathItem {
+  path: SkPath;
+  tool: InkTool;
+  width: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  strokeId: number;
+}
+
+type HistoryOp =
+  | { kind: 'draw'; item: SavedPathItem; stroke: Stroke }
+  | { kind: 'scribble_erase'; removed: Array<{ item: SavedPathItem; stroke: Stroke }> };
+
 interface InkCanvasProps {
   tool: InkTool;
+  penWidth?: number;
+  eraserWidth?: number;
+  scribbleEraseEnabled?: boolean;
   thresholds: Thresholds;
   onStall: (event: StallEvent) => void;
   onDiagnostics: (diagnostics: Diagnostics) => void;
+  onStrokeStart?: (tool: InkTool) => void;
   onStrokeComplete?: (stroke: Stroke) => void;
   onStrokeUndo?: (stroke: Stroke) => void;
+  onScribbleErase?: (erasedCount: number) => void;
   onHistory: (history: CanvasHistory) => void;
 }
 
-const PEN_WIDTH = 2.25;
+const DEFAULT_PEN_WIDTH = 2.4;
 const INK = '#23352f';
 const PAPER = '#ffffff';
 const REPORT_INTERVAL_MS = 125;
@@ -72,25 +92,156 @@ function makeGeometry() {
     blank: picture.finishRecordingAsPicture(),
     builder: Skia.PathBuilder.Make(),
     empty: Skia.PathBuilder.Make().build(),
-    pen: makePaint(INK, PEN_WIDTH),
+    pen: makePaint(INK, DEFAULT_PEN_WIDTH),
     eraser: makePaint(PAPER, ERASER_WIDTH),
   };
 }
 
+function cloneStrokeWorklet(s: Stroke): Stroke {
+  'worklet';
+  const pts: Stroke['points'] = [];
+  for (let i = 0; i < s.points.length; i++) {
+    const pt = s.points[i];
+    pts.push({ x: pt.x, y: pt.y, t: pt.t });
+  }
+  return s.tool ? { id: s.id, tool: s.tool, points: pts } : { id: s.id, points: pts };
+}
+
+/**
+ * 在 UI 线程判定刚抬笔的一画是否为“来回涂抹划掉”快捷擦除手势。
+ * 规则严格区分正常数学符号（m/w/8/∞/∫）与密集来回涂抹：
+ * 要求：点数 >= 12，跨度 >= 22px，且满足（折返 >= 4 且 弧长/对角线 >= 2.7）或（折返 >= 3 且 弧长/对角线 >= 3.5）。
+ */
+function detectScribbleWorklet(pts: Array<{ x: number; y: number }>): {
+  isScribble: boolean;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+} {
+  'worklet';
+  const n = pts.length;
+  if (n < 12) {
+    return { isScribble: false, minX: 0, minY: 0, maxX: 0, maxY: 0 };
+  }
+  let minX = pts[0].x;
+  let maxX = pts[0].x;
+  let minY = pts[0].y;
+  let maxY = pts[0].y;
+  for (let i = 1; i < n; i++) {
+    const p = pts[i];
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const dxBox = maxX - minX;
+  const dyBox = maxY - minY;
+  const diag = Math.sqrt(dxBox * dxBox + dyBox * dyBox);
+  if (diag < 22) {
+    return { isScribble: false, minX, minY, maxX, maxY };
+  }
+
+  // 降采样过滤微抖动，保留间距 >= 5.5px 的有效拐点
+  const sampledX: number[] = [pts[0].x];
+  const sampledY: number[] = [pts[0].y];
+  let pathLen = 0;
+  let prevX = pts[0].x;
+  let prevY = pts[0].y;
+  for (let i = 1; i < n; i++) {
+    const sx = pts[i].x - prevX;
+    const sy = pts[i].y - prevY;
+    const dist = Math.sqrt(sx * sx + sy * sy);
+    if (dist >= 5.5) {
+      pathLen += dist;
+      sampledX.push(pts[i].x);
+      sampledY.push(pts[i].y);
+      prevX = pts[i].x;
+      prevY = pts[i].y;
+    }
+  }
+
+  const m = sampledX.length;
+  if (m < 6) {
+    return { isScribble: false, minX, minY, maxX, maxY };
+  }
+
+  let reversals = 0;
+  let lastVx = sampledX[1] - sampledX[0];
+  let lastVy = sampledY[1] - sampledY[0];
+  let lastLen = Math.sqrt(lastVx * lastVx + lastVy * lastVy);
+
+  for (let i = 2; i < m; i++) {
+    const vx = sampledX[i] - sampledX[i - 1];
+    const vy = sampledY[i] - sampledY[i - 1];
+    const vLen = Math.sqrt(vx * vx + vy * vy);
+    if (vLen < 1 || lastLen < 1) continue;
+    const cos = (vx * lastVx + vy * lastVy) / (vLen * lastLen);
+    if (cos < -0.42) {
+      reversals += 1;
+      lastVx = vx;
+      lastVy = vy;
+      lastLen = vLen;
+    } else if (cos > 0.35) {
+      // 同方向顺延，合并方向向量减少圆弧误判
+      lastVx += vx;
+      lastVy += vy;
+      lastLen = Math.sqrt(lastVx * lastVx + lastVy * lastVy);
+    } else {
+      lastVx = vx;
+      lastVy = vy;
+      lastLen = vLen;
+    }
+  }
+
+  const density = pathLen / Math.max(1, diag);
+  const isScribble =
+    (reversals >= 4 && density >= 2.7) || (reversals >= 3 && density >= 3.5);
+  return { isScribble, minX, minY, maxX, maxY };
+}
+
 export const InkCanvas = memo(
   forwardRef<InkCanvasHandle, InkCanvasProps>(function InkCanvas(
-    { tool, thresholds, onDiagnostics, onStall, onStrokeComplete, onStrokeUndo, onHistory },
+    {
+      tool,
+      penWidth = DEFAULT_PEN_WIDTH,
+      eraserWidth = ERASER_WIDTH,
+      scribbleEraseEnabled = true,
+      thresholds,
+      onDiagnostics,
+      onStall,
+      onStrokeStart,
+      onStrokeComplete,
+      onStrokeUndo,
+      onScribbleErase,
+      onHistory,
+    },
     ref,
   ) {
     const recorder = useSharedValue(createRecorder());
     const features = useSharedValue(createFeatures());
     const detector = useSharedValue(createDetector());
     const chosen = useSharedValue(tool);
+    const chosenPenWidth = useSharedValue(penWidth);
+    const chosenEraserWidth = useSharedValue(eraserWidth);
+    const scribbleEnabled = useSharedValue(scribbleEraseEnabled);
     const limits = useSharedValue(thresholds);
     const activeTool = useSharedValue<InkTool>('pen');
+    const activeWidth = useSharedValue<number>(penWidth);
+    const activeLocalPts = useSharedValue<Array<{ x: number; y: number }>>([]);
+
     useEffect(() => {
       chosen.value = tool;
     }, [chosen, tool]);
+    useEffect(() => {
+      chosenPenWidth.value = penWidth;
+    }, [chosenPenWidth, penWidth]);
+    useEffect(() => {
+      chosenEraserWidth.value = eraserWidth;
+    }, [chosenEraserWidth, eraserWidth]);
+    useEffect(() => {
+      scribbleEnabled.value = scribbleEraseEnabled;
+    }, [scribbleEnabled, scribbleEraseEnabled]);
     useEffect(() => {
       limits.value = thresholds;
     }, [limits, thresholds]);
@@ -98,15 +249,19 @@ export const InkCanvas = memo(
     const callbacksRef = useRef({
       onDiagnostics,
       onStall,
+      onStrokeStart,
       onStrokeComplete,
       onStrokeUndo,
+      onScribbleErase,
       onHistory,
     });
     callbacksRef.current = {
       onDiagnostics,
       onStall,
+      onStrokeStart,
       onStrokeComplete,
       onStrokeUndo,
+      onScribbleErase,
       onHistory,
     };
 
@@ -116,20 +271,26 @@ export const InkCanvas = memo(
     const emitStall = useCallback((event: StallEvent) => {
       callbacksRef.current.onStall(event);
     }, []);
+    const emitStrokeStart = useCallback((startedTool: InkTool) => {
+      callbacksRef.current.onStrokeStart?.(startedTool);
+    }, []);
     const emitStrokeComplete = useCallback((stroke: Stroke) => {
       callbacksRef.current.onStrokeComplete?.(stroke);
     }, []);
     const emitStrokeUndo = useCallback((stroke: Stroke) => {
       callbacksRef.current.onStrokeUndo?.(stroke);
     }, []);
+    const emitScribbleErase = useCallback((count: number) => {
+      callbacksRef.current.onScribbleErase?.(count);
+    }, []);
     const emitHistory = useCallback((nextHistory: CanvasHistory) => {
       callbacksRef.current.onHistory(nextHistory);
     }, []);
 
     const [geometry] = useState(makeGeometry);
-    const paths = useSharedValue<{ path: SkPath; tool: InkTool }[]>([]);
-    // 撤销时同时保留下一步可恢复的路径和采集记录。新笔画落笔后清空。
-    const redoStack = useSharedValue<{ path: SkPath; tool: InkTool; stroke: Stroke }[]>([]);
+    const paths = useSharedValue<SavedPathItem[]>([]);
+    const undoStack = useSharedValue<HistoryOp[]>([]);
+    const redoStack = useSharedValue<HistoryOp[]>([]);
     const finished = useSharedValue(geometry.blank);
     const livePen = useSharedValue(geometry.empty);
     const liveEraser = useSharedValue(geometry.empty);
@@ -138,55 +299,154 @@ export const InkCanvas = memo(
 
     const refreshPicture = () => {
       'worklet';
-      // 在白纸上按时间顺序重放开源 Skia 路径。橡皮仅覆盖其经过的条带；
-      // 撤销橡皮后，被覆盖的笔画从原始路径恢复，之后画的笔可正常盖回。
       const target = geometry.picture.beginRecording();
       const savedList = paths.value;
       for (let i = 0; i < savedList.length; i++) {
         const saved = savedList[i];
-        target.drawPath(saved.path, saved.tool === 'eraser' ? geometry.eraser : geometry.pen);
+        const paint = saved.tool === 'eraser' ? geometry.eraser : geometry.pen;
+        paint.setStrokeWidth(saved.width);
+        target.drawPath(saved.path, paint);
       }
       finished.value = geometry.picture.finishRecordingAsPicture();
+    };
+
+    const reportHistory = () => {
+      'worklet';
+      scheduleOnRN(emitHistory, {
+        canUndo: undoStack.value.length > 0,
+        canRedo: redoStack.value.length > 0,
+      });
     };
 
     const finishStroke = () => {
       'worklet';
       if (recorder.value.writer === null) return;
       recorder.value.writer = null;
-      const nextPaths = paths.value.slice();
-      nextPaths.push({
-        path: geometry.builder.build(),
-        tool: activeTool.value,
-      });
-      paths.value = nextPaths;
+      const builtPath = geometry.builder.build();
+      const curLocalPts = activeLocalPts.value;
+      activeLocalPts.value = [];
       geometry.builder.reset();
       livePen.value = geometry.empty;
       liveEraser.value = geometry.empty;
       dirty.value = false;
-      refreshPicture();
-      if (recorder.value.strokes.length > 0) {
-        const latest = recorder.value.strokes[recorder.value.strokes.length - 1];
-        if (latest.points.length > 0) {
-          scheduleOnRN(emitStrokeComplete, {
-            id: latest.id,
-            ...(latest.tool ? { tool: latest.tool } : {}),
-            points: latest.points.map((point) => ({
-              x: point.x,
-              y: point.y,
-              t: point.t,
-            })),
-          });
+
+      const latestStroke =
+        recorder.value.strokes.length > 0
+          ? recorder.value.strokes[recorder.value.strokes.length - 1]
+          : null;
+
+      // 1. 画笔涂写快捷擦除：检测到密集来回涂抹且覆盖到已有笔迹时，自动擦除对应笔迹（支持撤销恢复）
+      if (
+        activeTool.value === 'pen' &&
+        scribbleEnabled.value &&
+        latestStroke &&
+        paths.value.length > 0
+      ) {
+        const check = detectScribbleWorklet(curLocalPts);
+        if (check.isScribble) {
+          const pad = 6;
+          const sMinX = check.minX - pad;
+          const sMaxX = check.maxX + pad;
+          const sMinY = check.minY - pad;
+          const sMaxY = check.maxY + pad;
+
+          const curPaths = paths.value;
+          const keepPaths: SavedPathItem[] = [];
+          const removedIds: number[] = [];
+          const removedItems: SavedPathItem[] = [];
+
+          for (let i = 0; i < curPaths.length; i++) {
+            const p = curPaths[i];
+            const overlaps =
+              p.tool === 'pen' &&
+              !(p.maxX < sMinX || p.minX > sMaxX || p.maxY < sMinY || p.minY > sMaxY);
+            if (overlaps) {
+              removedIds.push(p.strokeId);
+              removedItems.push(p);
+            } else {
+              keepPaths.push(p);
+            }
+          }
+
+          if (removedItems.length > 0) {
+            // 移除作为涂抹手势本身的那一笔
+            recorder.value.strokes.pop();
+
+            // 从 recorder 中移除被涂掉的笔迹并配对保存供撤销恢复
+            const removedPairs: Array<{ item: SavedPathItem; stroke: Stroke }> = [];
+            const nextStrokes: Stroke[] = [];
+            for (let i = 0; i < recorder.value.strokes.length; i++) {
+              const st = recorder.value.strokes[i];
+              let hitIdx = -1;
+              for (let k = 0; k < removedIds.length; k++) {
+                if (removedIds[k] === st.id) {
+                  hitIdx = k;
+                  break;
+                }
+              }
+              if (hitIdx >= 0) {
+                const cloned = cloneStrokeWorklet(st);
+                removedPairs.push({ item: removedItems[hitIdx], stroke: cloned });
+                scheduleOnRN(emitStrokeUndo, cloneStrokeWorklet(st));
+              } else {
+                nextStrokes.push(st);
+              }
+            }
+            recorder.value.strokes = nextStrokes;
+            paths.value = keepPaths;
+            const nextUndo = undoStack.value.slice();
+            nextUndo.push({ kind: 'scribble_erase', removed: removedPairs });
+            undoStack.value = nextUndo;
+            features.value.rewrittenAt = performance.now();
+            refreshPicture();
+            reportHistory();
+            scheduleOnRN(emitScribbleErase, removedPairs.length);
+            return;
+          }
         }
       }
-    };
 
-    // 工具按钮只在 JS 线程渲染，撤销/重做可用性由画布在每次结构变化后回报。
-    const reportHistory = () => {
-      'worklet';
-      scheduleOnRN(emitHistory, {
-        canUndo: recorder.value.strokes.length > 0,
-        canRedo: redoStack.value.length > 0,
-      });
+      // 2. 常规落笔/橡皮记录
+      let minX = 0;
+      let maxX = 0;
+      let minY = 0;
+      let maxY = 0;
+      if (curLocalPts.length > 0) {
+        minX = maxX = curLocalPts[0].x;
+        minY = maxY = curLocalPts[0].y;
+        for (let i = 1; i < curLocalPts.length; i++) {
+          const p = curLocalPts[i];
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+      }
+
+      const strokeId = latestStroke ? latestStroke.id : -1;
+      const savedItem: SavedPathItem = {
+        path: builtPath,
+        tool: activeTool.value,
+        width: activeWidth.value,
+        minX,
+        minY,
+        maxX,
+        maxY,
+        strokeId,
+      };
+      const nextPaths = paths.value.slice();
+      nextPaths.push(savedItem);
+      paths.value = nextPaths;
+
+      if (latestStroke && latestStroke.points.length > 0) {
+        const cloned = cloneStrokeWorklet(latestStroke);
+        const nextUndo = undoStack.value.slice();
+        nextUndo.push({ kind: 'draw', item: savedItem, stroke: cloned });
+        undoStack.value = nextUndo;
+        scheduleOnRN(emitStrokeComplete, cloneStrokeWorklet(latestStroke));
+      }
+      refreshPicture();
+      reportHistory();
     };
 
     useImperativeHandle(
@@ -197,7 +457,6 @@ export const InkCanvas = memo(
             try {
               scheduleOnUI(() => {
                 'worklet';
-                // 事件和点都由 UI 线程写入，同一屏障复制二者，不会漏掉 JS 尚未显示的事件。
                 scheduleOnRN(resolve, {
                   strokes: copyStrokes(recorder.value),
                   stallEvents: detector.value.events.map((e) => ({
@@ -218,94 +477,114 @@ export const InkCanvas = memo(
           scheduleOnUI(() => {
             'worklet';
             finishStroke();
-            const removed = recorder.value.strokes.pop();
-            if (!removed) {
+            const curUndo = undoStack.value;
+            const op = curUndo[curUndo.length - 1];
+            if (!op) {
               reportHistory();
               return;
             }
-            const curPaths = paths.value;
-            const saved = curPaths[curPaths.length - 1];
-            paths.value = curPaths.slice(0, -1);
-            if (saved) {
-              const copiedPoints: Stroke['points'] = [];
-              for (let i = 0; i < removed.points.length; i++) {
-                const pt = removed.points[i];
-                copiedPoints.push({ x: pt.x, y: pt.y, t: pt.t });
+            undoStack.value = curUndo.slice(0, -1);
+            const nextRedo = redoStack.value.slice();
+            nextRedo.push(op);
+            redoStack.value = nextRedo;
+
+            if (op.kind === 'draw') {
+              const nextPaths: SavedPathItem[] = [];
+              let removedOne = false;
+              for (let i = paths.value.length - 1; i >= 0; i--) {
+                const it = paths.value[i];
+                if (!removedOne && it.strokeId === op.item.strokeId) {
+                  removedOne = true;
+                  continue;
+                }
+                nextPaths.unshift(it);
               }
-              const nextRedo = redoStack.value.slice();
-              nextRedo.push({
-                path: saved.path,
-                tool: saved.tool,
-                stroke: removed.tool
-                  ? { id: removed.id, tool: removed.tool, points: copiedPoints }
-                  : { id: removed.id, points: copiedPoints },
-              });
-              redoStack.value = nextRedo;
+              paths.value = nextPaths;
+
+              const nextStrokes: Stroke[] = [];
+              let removedStroke = false;
+              for (let i = recorder.value.strokes.length - 1; i >= 0; i--) {
+                const st = recorder.value.strokes[i];
+                if (!removedStroke && st.id === op.stroke.id) {
+                  removedStroke = true;
+                  continue;
+                }
+                nextStrokes.unshift(st);
+              }
+              recorder.value.strokes = nextStrokes;
+              if (op.stroke.tool === 'eraser') {
+                features.value.eraseAt = -1;
+                features.value.erasePath = [];
+              }
+              scheduleOnRN(emitStrokeUndo, cloneStrokeWorklet(op.stroke));
+            } else {
+              // 撤销涂写擦除：把被擦除的笔迹原样恢复回画布与引擎
+              const nextPaths = paths.value.slice();
+              const nextStrokes = recorder.value.strokes.slice();
+              for (let i = 0; i < op.removed.length; i++) {
+                const pair = op.removed[i];
+                nextPaths.push(pair.item);
+                nextStrokes.push(cloneStrokeWorklet(pair.stroke));
+                scheduleOnRN(emitStrokeComplete, cloneStrokeWorklet(pair.stroke));
+              }
+              paths.value = nextPaths;
+              recorder.value.strokes = nextStrokes;
             }
-            if (removed.tool === 'eraser') {
-              features.value.eraseAt = -1;
-              features.value.erasePath = [];
-            }
+
             refreshPicture();
             reportHistory();
-            const undoPoints: Stroke['points'] = [];
-            for (let i = 0; i < removed.points.length; i++) {
-              const pt = removed.points[i];
-              undoPoints.push({ x: pt.x, y: pt.y, t: pt.t });
-            }
-            scheduleOnRN(
-              emitStrokeUndo,
-              removed.tool
-                ? { id: removed.id, tool: removed.tool, points: undoPoints }
-                : { id: removed.id, points: undoPoints },
-            );
           });
           return Promise.resolve();
         },
         redo: () => {
           scheduleOnUI(() => {
             'worklet';
-            // 没有可重做的笔画时直接返回，避免误结束仍在书写的当前笔。
             const curRedo = redoStack.value;
-            const saved = curRedo[curRedo.length - 1];
-            if (!saved) {
+            const op = curRedo[curRedo.length - 1];
+            if (!op) {
               reportHistory();
               return;
             }
             redoStack.value = curRedo.slice(0, -1);
             finishStroke();
-            const copiedPoints: Stroke['points'] = [];
-            for (let i = 0; i < saved.stroke.points.length; i++) {
-              const pt = saved.stroke.points[i];
-              copiedPoints.push({ x: pt.x, y: pt.y, t: pt.t });
+            const nextUndo = undoStack.value.slice();
+            nextUndo.push(op);
+            undoStack.value = nextUndo;
+
+            if (op.kind === 'draw') {
+              const restored = cloneStrokeWorklet(op.stroke);
+              recorder.value.strokes.push(restored);
+              const nextPaths = paths.value.slice();
+              nextPaths.push(op.item);
+              paths.value = nextPaths;
+              scheduleOnRN(emitStrokeComplete, cloneStrokeWorklet(op.stroke));
+            } else {
+              // 重做涂写擦除：再次移除该批笔迹
+              const dropIds: number[] = [];
+              for (let i = 0; i < op.removed.length; i++) {
+                dropIds.push(op.removed[i].stroke.id);
+                scheduleOnRN(emitStrokeUndo, cloneStrokeWorklet(op.removed[i].stroke));
+              }
+              paths.value = paths.value.filter((p) => !dropIds.includes(p.strokeId));
+              recorder.value.strokes = recorder.value.strokes.filter(
+                (st) => !dropIds.includes(st.id),
+              );
             }
-            const restoredStroke: Stroke = saved.stroke.tool
-              ? { id: saved.stroke.id, tool: saved.stroke.tool, points: copiedPoints }
-              : { id: saved.stroke.id, points: copiedPoints };
-            recorder.value.strokes.push(restoredStroke);
-            const nextPaths = paths.value.slice();
-            nextPaths.push({ path: saved.path, tool: saved.tool });
-            paths.value = nextPaths;
-            // 画布检测特征不因重做回滚；但引擎需要重新看到这枚笔画，保持会话与导出一致。
+
             refreshPicture();
             reportHistory();
-            scheduleOnRN(
-              emitStrokeComplete,
-              saved.stroke.tool
-                ? { id: saved.stroke.id, tool: saved.stroke.tool, points: copiedPoints.slice() }
-                : { id: saved.stroke.id, points: copiedPoints.slice() },
-            );
           });
           return Promise.resolve();
         },
         clear: () => {
           scheduleOnUI(() => {
             'worklet';
-            // 清空画布但不删除已观测的卡壳事件，历史回看与导出仍保留这些记录。
             recorder.value = createRecorder();
             features.value = createFeatures();
             paths.value = [];
+            undoStack.value = [];
             redoStack.value = [];
+            activeLocalPts.value = [];
             const d = detector.value;
             d.lastAt = -1;
             d.slowSince = -1;
@@ -329,18 +608,24 @@ export const InkCanvas = memo(
           return Promise.resolve();
         },
       }),
-      [emitDiagnostics, emitHistory, emitStrokeComplete, emitStrokeUndo],
+      [emitDiagnostics, emitHistory, emitScribbleErase, emitStrokeComplete, emitStrokeUndo],
     );
 
-    const sample = (down: boolean, x: number, y: number, absoluteX: number, absoluteY: number, now: number) => {
+    const sample = (
+      down: boolean,
+      x: number,
+      y: number,
+      absoluteX: number,
+      absoluteY: number,
+      now: number,
+    ) => {
       'worklet';
-      // RNGH 负责分发，Reanimated/Worklets 在 UI 线程运行。按窗口坐标采集，
-      // 用画布局部坐标求弧长和擦除距离，题干展开改变画布位置也不会拼出伪线段。
       const state = recorder.value;
       const f = features.value;
       const currentTool = activeTool.value;
       const moved = !down && (f.lastX !== x || f.lastY !== y);
       appendPoint(state, absoluteX, absoluteY, now);
+      activeLocalPts.value.push({ x, y });
       const rewrite = observeTouch(f, currentTool, down, x, y, now, limits.value);
       const event = detect(
         detector.value,
@@ -366,11 +651,14 @@ export const InkCanvas = memo(
         const now = performance.now();
         const touch = event.changedTouches[0];
         if (recorder.value.writer !== null || !touch) return;
-        activeTool.value = chosen.value;
-        beginStroke(recorder.value, touch.id, activeTool.value);
-        // 新的落笔形成新分支，之前撤销的笔画不再可重做。
+        const t = chosen.value;
+        activeTool.value = t;
+        activeWidth.value = t === 'eraser' ? chosenEraserWidth.value : chosenPenWidth.value;
+        activeLocalPts.value = [];
+        beginStroke(recorder.value, touch.id, t);
         redoStack.value = [];
         reportHistory();
+        scheduleOnRN(emitStrokeStart, t);
         sample(true, touch.x, touch.y, touch.absoluteX, touch.absoluteY, now);
         GestureStateManager.activate(event.handlerTag);
       },
@@ -450,7 +738,7 @@ export const InkCanvas = memo(
             path={livePen}
             style="stroke"
             color={INK}
-            strokeWidth={PEN_WIDTH}
+            strokeWidth={penWidth}
             strokeCap="round"
             strokeJoin="round"
           />
@@ -458,7 +746,7 @@ export const InkCanvas = memo(
             path={liveEraser}
             style="stroke"
             color={PAPER}
-            strokeWidth={ERASER_WIDTH}
+            strokeWidth={eraserWidth}
             strokeCap="round"
             strokeJoin="round"
           />

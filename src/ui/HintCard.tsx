@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { HINT_STYLE_LABELS } from '../engine';
 import type { useHints } from '../hints';
@@ -11,23 +12,32 @@ type Props = Pick<
   'current' | 'advance' | 'dismiss' | 'dismissWithThinking'
 >;
 
-export function HintCard({ current, advance, dismiss, dismissWithThinking }: Props) {
+export const HintCard = memo(function HintCard({
+  current,
+  advance,
+  dismiss,
+  dismissWithThinking,
+}: Props) {
   if (!current) return null;
   const styleTag = current.style ? ` · ${HINT_STYLE_LABELS[current.style]}` : '';
-  const sourceLabel =
-    current.source === 'offline'
-      ? '当前为离线提示'
+  const stepBadge = current.stepTag ? ` · ${current.stepTag}` : '';
+  const sourceLabel = current.upgrading
+    ? '正在结合笔迹深化…'
+    : current.source === 'offline'
+      ? '离线步骤引导'
       : current.source === 'cache'
-        ? '已缓存思路'
+        ? '步骤图谱定位'
         : current.source === 'online'
-          ? '题目提示'
-          : '正在请求';
+          ? '针对当前笔迹'
+          : '正在分析草稿…';
 
   return (
     <View style={[styles.card, current.level === 0 && styles.nudgeCard]}>
       <View style={styles.header}>
         <Text style={styles.title}>
-          {current.level === 0 ? '微轻推 L0' : `L${current.level}`} · {STALL_LABEL[current.type]}{styleTag}
+          {current.level === 0 ? '微轻推 L0' : `L${current.level}`} · {STALL_LABEL[current.type]}
+          {stepBadge}
+          {styleTag}
         </Text>
         <Text style={styles.source}>{sourceLabel}</Text>
       </View>
@@ -45,34 +55,44 @@ export function HintCard({ current, advance, dismiss, dismissWithThinking }: Pro
           />
         </View>
       </ScrollView>
-      <View style={styles.actions}>
-        <ActionButton label="我在想，别打扰" onPress={dismissWithThinking} />
-        <ActionButton label="收起" onPress={dismiss} />
-        {current.level < 3 && (
-          <ActionButton
-            label={current.level === 0 ? '展开 L1 思路' : '再提示一点'}
-            primary
-            onPress={advance}
-            disabled={current.source === 'loading'}
-          />
-        )}
+      <View style={styles.footerRow}>
+        <Text style={styles.resumeHint}>开始写字自动收起</Text>
+        <View style={styles.actions}>
+          <ActionButton label="我在想，别打扰" onPress={dismissWithThinking} />
+          <ActionButton label="收起" onPress={dismiss} />
+          {current.level < 3 && (
+            <ActionButton
+              label={
+                current.upgrading
+                  ? '生成中…'
+                  : current.level === 0
+                    ? '展开 L1 思路'
+                    : `再提示一点 (L${current.level + 1})`
+              }
+              primary
+              onPress={advance}
+              disabled={current.source === 'loading' || Boolean(current.upgrading)}
+            />
+          )}
+        </View>
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   card: {
     alignSelf: 'center',
     width: '100%',
-    maxWidth: 540,
+    maxWidth: 560,
     maxHeight: '94%',
     padding: 12,
     gap: 5,
     backgroundColor: '#f1f6f3',
     borderColor: '#b4c8bb',
     borderWidth: 1,
-    borderRadius: 9,
+    borderRadius: 10,
+    elevation: 3,
   },
   nudgeCard: {
     paddingVertical: 8,
@@ -87,10 +107,18 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 4,
   },
-  title: { fontWeight: '700', fontSize: 15, color: '#244636' },
+  title: { fontWeight: '700', fontSize: 14.5, color: '#244636' },
   source: { color: '#53705d', fontSize: 12 },
   scroll: { flexGrow: 0, flexShrink: 1 },
   copy: { paddingVertical: 3 },
-  text: { fontSize: 16, color: '#22392b', lineHeight: 23 },
+  text: { fontSize: 15.5, color: '#22392b', lineHeight: 23 },
+  footerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  resumeHint: { fontSize: 11.5, color: '#6b8274' },
   actions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 6, flexWrap: 'wrap' },
 });
