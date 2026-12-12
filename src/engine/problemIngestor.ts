@@ -1,7 +1,11 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { deviceSessionManager, getAgentBackendUrl } from '../agent/backendSession';
 import {
-  isLocalModelUrl,
+  getEffectiveEdgeLlmConfig,
+  getEffectiveLlmConfig,
+  getEffectiveVlmConfig,
+} from '../config/apiConfig';
+import {
   resolveChatEndpoint,
   type CompletionResponse,
 } from '../hints/safety';
@@ -47,34 +51,21 @@ function hashProblemText(text: string): string {
   return 'prob_' + (h >>> 0).toString(16).padStart(8, '0');
 }
 
-/** 统一解析视觉识题端点：支持单独 VLM 配置或与商用解题大模型共用 Base URL / API Key */
+/** 统一解析视觉识题端点：优先读取客户端「模型设置」，其次环境变量（支持单独 VLM 或复用多模态 LLM） */
 export function resolveVlmConnection(): {
   base: string;
   apiKey?: string;
   model: string;
   isLocal: boolean;
 } | null {
-  const base = (
-    process.env.EXPO_PUBLIC_VLM_BASE_URL ??
-    process.env.EXPO_PUBLIC_LLM_BASE_URL ??
-    process.env.EXPO_PUBLIC_EDGE_LLM_URL
-  )
-    ?.trim()
-    .replace(/\/+$/, '');
-  const apiKey = (
-    process.env.EXPO_PUBLIC_VLM_API_KEY ?? process.env.EXPO_PUBLIC_LLM_API_KEY
-  )?.trim();
-  const explicitVlmModel = process.env.EXPO_PUBLIC_VLM_MODEL?.trim();
-  const sharedLlmModel = process.env.EXPO_PUBLIC_LLM_MODEL?.trim();
-  const model =
-    explicitVlmModel ||
-    (sharedLlmModel && /vl|vision|gemini|gpt-4|gpt-5|claude|qvq|multimodal/i.test(sharedLlmModel)
-      ? sharedLlmModel
-      : '');
-  if (!base || !model) return null;
-  const isLocal = isLocalModelUrl(base);
-  if (!isLocal && !apiKey) return null;
-  return { base, apiKey: apiKey || undefined, model, isLocal };
+  const cfg = getEffectiveVlmConfig();
+  if (!cfg) return null;
+  return {
+    base: cfg.base,
+    apiKey: cfg.apiKey,
+    model: cfg.model,
+    isLocal: cfg.isLocal,
+  };
 }
 
 /** 对设备端 ML Kit OCR 的常见数学扁平化误差做零耗时启发式规整（仅无 VLM 纯离线分支使用） */
@@ -147,22 +138,19 @@ export class ProblemIngestorAdapter implements IProblemIngestorAdapter {
     }
 
     const vlmConn = resolveVlmConnection();
-    const edgeBase = process.env.EXPO_PUBLIC_EDGE_LLM_URL?.trim();
-    const edgeModel = process.env.EXPO_PUBLIC_EDGE_LLM_MODEL?.trim() || 'qwen2-math:1.5b';
-    const cloudBase = process.env.EXPO_PUBLIC_LLM_BASE_URL?.trim();
-    const cloudKey = process.env.EXPO_PUBLIC_LLM_API_KEY?.trim();
-    const cloudModel = process.env.EXPO_PUBLIC_LLM_MODEL?.trim();
+    const edgeCfg = getEffectiveEdgeLlmConfig();
+    const cloudCfg = getEffectiveLlmConfig();
 
-    const useEdge = !vlmConn && Boolean(edgeBase);
-    const useCloud = !vlmConn && !useEdge && Boolean(cloudBase && cloudKey && cloudModel);
+    const useEdge = !vlmConn && Boolean(edgeCfg);
+    const useCloud = !vlmConn && !useEdge && Boolean(cloudCfg);
     const looksMath = /[=+\-*/^_{}()|∫∑√λΦ]|lim|sin|cos|ln|det|矩阵|积分|概率/i.test(normalized);
 
     if ((vlmConn || useEdge || useCloud) && looksMath) {
-      const targetBase = vlmConn ? vlmConn.base : useEdge ? edgeBase! : cloudBase!;
+      const targetBase = vlmConn ? vlmConn.base : useEdge ? edgeCfg!.base : cloudCfg!.base;
       const localMode = vlmConn ? vlmConn.isLocal : useEdge;
       const endpoint = resolveChatEndpoint(targetBase, localMode);
-      const model = vlmConn ? vlmConn.model : useEdge ? edgeModel : cloudModel!;
-      const authKey = vlmConn ? vlmConn.apiKey : useCloud ? cloudKey : undefined;
+      const model = vlmConn ? vlmConn.model : useEdge ? edgeCfg!.model : cloudCfg!.model;
+      const authKey = vlmConn ? vlmConn.apiKey : useCloud ? cloudCfg!.apiKey : undefined;
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), localMode ? 10000 : 8000);
       try {
@@ -230,7 +218,7 @@ export class ProblemIngestorAdapter implements IProblemIngestorAdapter {
         return this.refineOcrText(hintMlkitText);
       }
       throw new Error(
-        '未配置托管后端或视觉识题 API（请在 .env.local 配置 EXPO_PUBLIC_AGENT_BACKEND_URL 或商用 VLM 环境变量）。',
+        '未配置托管后端或视觉识题 API，请点击顶栏「设置」填入你自己的多模态 API Key（如 qwen-vl-max），或直接粘贴题目文本。',
       );
     }
 

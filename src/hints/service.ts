@@ -1,3 +1,4 @@
+import { getEffectiveLlmConfig } from '../config/apiConfig';
 import type { HintStyle } from '../engine/personalizedPolicy';
 import { getOfflineStyledHint } from '../engine/solutionCache';
 import type { StallType } from '../stalls';
@@ -43,11 +44,10 @@ function offlineHint({ type, level, style }: HintRequest): HintResult {
 // Expo 在打包时只对 process.env.EXPO_PUBLIC_* 的静态点访问执行替换。
 export async function getHint(request: HintRequest, signal?: AbortSignal): Promise<HintResult> {
   const fallback = offlineHint(request);
-  const base = process.env.EXPO_PUBLIC_LLM_BASE_URL?.trim().replace(/\/+$/, '');
-  const key = process.env.EXPO_PUBLIC_LLM_API_KEY?.trim();
-  const model = process.env.EXPO_PUBLIC_LLM_MODEL?.trim();
+  const llmCfg = getEffectiveLlmConfig();
   const question = request.question.trim();
-  if (!question || !base || !key || !model || signal?.aborted) return fallback;
+  if (!question || !llmCfg || signal?.aborted) return fallback;
+  const { base, apiKey: key, model } = llmCfg;
   const endpoint = resolveChatEndpoint(base, false);
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -65,10 +65,12 @@ export async function getHint(request: HintRequest, signal?: AbortSignal): Promi
           : '长时阻滞';
     // 将响应体读取也纳入八秒时限。部分 fetch 实现在响应头到达后仍可能挂起。
     const completion = async (): Promise<HintResult> => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (key) headers.Authorization = 'Bearer ' + key;
       const response = await fetch(endpoint, {
         method: 'POST',
         signal: controller.signal,
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+        headers,
         body: JSON.stringify({
           model,
           stream: false,

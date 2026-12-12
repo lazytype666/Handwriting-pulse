@@ -1,4 +1,5 @@
 import { deviceSessionManager, getAgentBackendUrl } from '../agent/backendSession';
+import { getEffectiveEdgeLlmConfig, getEffectiveLlmConfig } from '../config/apiConfig';
 import {
   filterSafeHintText,
   PREWARM_TIMEOUT_MS,
@@ -739,17 +740,20 @@ export class SolutionCacheManager {
     if (inflight) return inflight;
 
     const backendBase = getAgentBackendUrl();
-    const edgeBase = process.env.EXPO_PUBLIC_EDGE_LLM_URL?.trim().replace(/\/+$/, '');
-    const edgeModel = process.env.EXPO_PUBLIC_EDGE_LLM_MODEL?.trim() || 'qwen2-math:1.5b';
+    const edgeCfg = getEffectiveEdgeLlmConfig();
+    const cloudCfg = getEffectiveLlmConfig();
 
-    const cloudBase = process.env.EXPO_PUBLIC_LLM_BASE_URL?.trim().replace(/\/+$/, '');
-    const cloudKey = process.env.EXPO_PUBLIC_LLM_API_KEY?.trim();
-    const cloudModel = process.env.EXPO_PUBLIC_LLM_MODEL?.trim();
+    const edgeBase = edgeCfg?.base;
+    const edgeModel = edgeCfg?.model ?? 'qwen2-math:1.5b';
+
+    const cloudBase = cloudCfg?.base;
+    const cloudKey = cloudCfg?.apiKey;
+    const cloudModel = cloudCfg?.model;
 
     // 优先尝试后端托管网关（BR-03：Redis + PostgreSQL 共享图谱缓存命中 <20ms，大幅降低商业 API 重复开销）
     const useGateway = Boolean(backendBase);
     const useEdge = Boolean(edgeBase);
-    const useCloud = !useEdge && Boolean(cloudBase && cloudKey && cloudModel);
+    const useCloud = !useEdge && Boolean(cloudBase && cloudModel);
     if (!useGateway && !useEdge && !useCloud) return null;
 
     const task = (async () => {

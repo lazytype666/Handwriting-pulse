@@ -32,6 +32,7 @@ type Props = {
   question: string;
   engine?: HandwritingPulseEngine;
   onSave: (value: string) => void;
+  onOpenSettings?: () => void;
   onClose: () => void;
 };
 type Message = { kind: 'info' | 'error'; text: string };
@@ -43,7 +44,7 @@ const OCR_SOURCE_LABEL: Record<string, string> = {
   mlkit_local: '设备端 ML Kit 离线识别',
 };
 
-export function QuestionEditor({ question, engine, onSave, onClose }: Props) {
+export function QuestionEditor({ question, engine, onSave, onOpenSettings, onClose }: Props) {
   const [draft, setDraft] = useState(question);
   const [busy, setBusy] = useState<OcrSource | 'retry' | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -190,10 +191,17 @@ export function QuestionEditor({ question, engine, onSave, onClose }: Props) {
                   已切换至托管网关（隐藏客户端 API Key · 自动复用云端解题图谱共享缓存）
                 </Text>
               )}
-              {IS_EXPO_GO && !vlmReady && (
-                <Text style={styles.notice}>
-                  未配置托管网关或商用 VLM API（EXPO_PUBLIC_AGENT_BACKEND_URL 或 EXPO_PUBLIC_LLM_*）。当前仅支持手填题干或加载下方离线示例。
-                </Text>
+              {!vlmReady && (
+                <View style={styles.noticeBox}>
+                  <Text style={styles.notice}>
+                    {IS_EXPO_GO
+                      ? '尚未配置模型 API Key 或托管网关。填入你自己的多模态 API Key 即可解锁拍照识题与专属图谱，或直接手填题干 / 加载离线示例。'
+                      : '尚未配置多模态 API Key 或托管网关，当前拍照将走本机离线 OCR 与离线兜底提示；填入你自己的 API Key 可提升复杂公式识别与解题图谱精度。'}
+                  </Text>
+                  {onOpenSettings && (
+                    <ActionButton label="填入我的 API Key" onPress={onOpenSettings} />
+                  )}
+                </View>
               )}
               {message && (
                 <Text
@@ -343,11 +351,15 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
   },
-  notice: {
-    color: '#6a5220',
+  noticeBox: {
     backgroundColor: '#fbf3df',
     borderRadius: 6,
     padding: 9,
+    gap: 8,
+    alignItems: 'flex-start',
+  },
+  notice: {
+    color: '#6a5220',
     fontSize: 13,
     lineHeight: 19,
   },

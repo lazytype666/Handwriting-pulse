@@ -1,4 +1,5 @@
 import * as FileSystem from 'expo-file-system/legacy';
+import { getEffectiveAgentBackendUrl } from '../config/apiConfig';
 
 const AUTH_STORE_FILE = 'inkpulse-device-auth.json';
 const SESSION_TIMEOUT_MS = 6000;
@@ -10,6 +11,7 @@ export interface DeviceAuthRecord {
   refreshToken: string;
   expiresAt: number;
   boundAccount?: string;
+  backendBaseUrl?: string;
 }
 
 function generateDeviceUuid(): string {
@@ -22,10 +24,9 @@ function getAuthStoreUri(): string | null {
   return dir ? dir + AUTH_STORE_FILE : null;
 }
 
-/** 读取已配置的独立智能体/托管网关后端基地址（留空表示使用直连或离线模式） */
+/** 读取已配置的独立智能体/托管网关后端基地址（优先客户端「模型设置」，其次环境变量，留空表示直连或离线） */
 export function getAgentBackendUrl(): string | null {
-  const raw = process.env.EXPO_PUBLIC_AGENT_BACKEND_URL?.trim().replace(/\/+$/, '');
-  return raw && raw.length > 0 ? raw : null;
+  return getEffectiveAgentBackendUrl();
 }
 
 /** 当前是否已启用后端托管网关（隐藏商业 API Key + 启用云端共享图谱缓存） */
@@ -107,9 +108,11 @@ class DeviceSessionManager {
 
     const existing = await this.loadStoredRecord();
     const now = Date.now();
+    const sameBackend = !existing?.backendBaseUrl || existing.backendBaseUrl === base;
     if (
       !forceRefresh &&
       existing &&
+      sameBackend &&
       existing.accessToken &&
       existing.userId &&
       existing.expiresAt > now + 30_000
@@ -124,8 +127,8 @@ class DeviceSessionManager {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), SESSION_TIMEOUT_MS);
       try {
-        // 优先尝试用 refreshToken 续期
-        if (existing?.refreshToken && !forceRefresh) {
+        // 优先尝试用 refreshToken 续期（仅在同一后端地址下有效）
+        if (existing?.refreshToken && sameBackend && !forceRefresh) {
           const refreshResp = await fetch(`${base}/v1/auth/refresh`, {
             method: 'POST',
             signal: controller.signal,
@@ -146,6 +149,7 @@ class DeviceSessionManager {
                 accessToken: data.accessToken,
                 refreshToken: data.refreshToken || existing.refreshToken,
                 expiresAt: Date.now() + Math.max(120, data.expiresInSec ?? 3600) * 1000,
+                backendBaseUrl: base,
                 ...(existing.boundAccount ? { boundAccount: existing.boundAccount } : {}),
               };
               await this.persistRecord(updated);
@@ -175,6 +179,7 @@ class DeviceSessionManager {
           accessToken: data.accessToken,
           refreshToken: data.refreshToken ?? '',
           expiresAt: Date.now() + Math.max(120, data.expiresInSec ?? 3600) * 1000,
+          backendBaseUrl: base,
           ...(existing?.boundAccount ? { boundAccount: existing.boundAccount } : {}),
         };
         await this.persistRecord(next);

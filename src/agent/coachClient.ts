@@ -1,3 +1,4 @@
+import { getEffectiveLlmConfig } from '../config/apiConfig';
 import { resolveChatEndpoint, type CompletionResponse } from '../hints/safety';
 import {
   deviceSessionManager,
@@ -220,10 +221,9 @@ export class LearningCoachAgentClient {
       }
     }
 
-    const llmBase = process.env.EXPO_PUBLIC_LLM_BASE_URL?.trim().replace(/\/+$/, '');
-    const llmKey = process.env.EXPO_PUBLIC_LLM_API_KEY?.trim();
-    const llmModel = process.env.EXPO_PUBLIC_LLM_MODEL?.trim();
-    if (llmBase && llmKey && llmModel) {
+    const llmCfg = getEffectiveLlmConfig();
+    if (llmCfg) {
+      const { base: llmBase, apiKey: llmKey, model: llmModel } = llmCfg;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -245,13 +245,14 @@ export class LearningCoachAgentClient {
           .filter(Boolean)
           .join('\n');
 
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (llmKey) {
+          headers.Authorization = `Bearer ${llmKey}`;
+        }
         const resp = await fetch(endpoint, {
           method: 'POST',
           signal: controller.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${llmKey}`,
-          },
+          headers,
           body: JSON.stringify({
             model: llmModel,
             stream: false,

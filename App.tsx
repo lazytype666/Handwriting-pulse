@@ -11,6 +11,7 @@ import {
   type InkTool,
   type Stroke,
 } from './src/capture';
+import { bootstrapUserApiConfig } from './src/config/apiConfig';
 import {
   bootstrapOptionalOnnxAcceleration,
   HandwritingPulseEngine,
@@ -22,6 +23,7 @@ import { copyToFolder, saveSnapshot } from './src/export';
 import { useHints } from './src/hints';
 import { DEFAULT_THRESHOLDS, type StallEvent } from './src/stalls';
 import { AnnotationCapsule } from './src/ui/AnnotationCapsule';
+import { ApiSettingsView } from './src/ui/ApiSettingsView';
 import { CoachAgentView } from './src/ui/CoachAgentView';
 import { ConfirmDialog } from './src/ui/ConfirmDialog';
 import { ActionButton } from './src/ui/Controls';
@@ -81,12 +83,13 @@ function Workspace() {
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [question, setQuestion] = useState('');
   const [prewarmState, setPrewarmState] = useState<'idle' | 'prewarming' | 'ready' | 'offline'>('idle');
-  const [view, setView] = useState<'question' | 'history' | 'coach' | null>(null);
+  const [view, setView] = useState<'question' | 'history' | 'coach' | 'settings' | null>(null);
   const [events, setEvents] = useState<StallEvent[]>([]);
 
-  // 1. 初始化加载本地持久化运动指纹、个性化权重、数字孪生及可选 Dev Client ONNX 原生加速轨
+  // 1. 初始化加载客户端自定义模型设置、本地持久化运动指纹、个性化权重、数字孪生及可选 ONNX 原生加速轨
   useEffect(() => {
     let active = true;
+    void bootstrapUserApiConfig();
     void engineRef.current.bootstrapStorage().then((profile) => {
       if (!active || !profile) return;
       setCompanionMode(engineRef.current.getCompanionMode());
@@ -290,6 +293,7 @@ function Workspace() {
           <ActionButton label={question ? '查看题干' : '题干'} onPress={() => setView('question')} />
           <ActionButton label="历史" onPress={() => setView('history')} />
           <ActionButton label="学情报告" onPress={() => setView('coach')} />
+          <ActionButton label="设置" onPress={() => setView('settings')} />
         </View>
         {!!question && prewarmState !== 'idle' && (
           <View
@@ -392,6 +396,7 @@ function Workspace() {
         <QuestionEditor
           question={question}
           engine={engineRef.current}
+          onOpenSettings={() => setView('settings')}
           onClose={() => setView(null)}
           onSave={(value) => {
             if (value !== question) {
@@ -426,6 +431,19 @@ function Workspace() {
         <CoachAgentView
           engine={engineRef.current}
           onClose={() => setView(null)}
+        />
+      )}
+      {view === 'settings' && (
+        <ApiSettingsView
+          onClose={() => setView(null)}
+          onSaved={() => {
+            if (question.trim() && prewarmState === 'offline') {
+              setPrewarmState('prewarming');
+              void engineRef.current.updateProblemText(question).then((cachedOk) => {
+                setPrewarmState(cachedOk ? 'ready' : 'offline');
+              });
+            }
+          }}
         />
       )}
       {confirmingClear && (

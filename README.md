@@ -33,6 +33,7 @@
 | **图谱对齐诊断（FR-02）** | [`src/ui/DiagnosticsPanel.tsx`](src/ui/DiagnosticsPanel.tsx) | 实时展示当前匹配步骤、推进度 `stepProgress`、关键锚点缺口 `anchorGap`、实时歧路概率 `pitfallProb` 与跨步脉冲 |
 | **识题与托管网关（FR-03）** | [`src/ui/QuestionEditor.tsx`](src/ui/QuestionEditor.tsx)、[`src/agent/backendSession.ts`](src/agent/backendSession.ts) | 匿名 `device_uuid` 自动换取短期 JWT；配置后端后自动切换托管 VLM 识题与云端共享图谱缓存；支持裁剪图一键重识计时与连续失败引导 |
 | **脱敏导出与贡献（FR-05）** | [`src/ui/ExportDialog.tsx`](src/ui/ExportDialog.tsx)、[`src/export/`](src/export/) | 导出 `v2.0-annotated` JSON；提供默认关闭的显式勾选开关，授权后同步去身份样本至研究服务器 |
+| **自带 API Key 设置（BYOK）** | [`src/ui/ApiSettingsView.tsx`](src/ui/ApiSettingsView.tsx)、[`src/config/apiConfig.ts`](src/config/apiConfig.ts) | 顶栏「设置」支持用户直接填入自己的 OpenAI 兼容 API Key（内置阿里百炼/DeepSeek/智谱/硅基流动/OpenAI 预设）、独立 VLM、托管后端或局域网 Ollama，支持一键测速与本机私有持久化 |
 
 ### 2. 独立智能体后端与数据库交互模式（FastAPI + PostgreSQL 16 + Redis 7）
 
@@ -62,7 +63,7 @@ npm run typecheck
 npm start
 ```
 
-不填写任何密钥即可直接体验全离线 6 道高数/线代/概率图谱示例、端侧双流网络、离线分层提示与「学情报告」离线诊断。若需接入托管后端或商业模型，复制 [.env.example](.env.example) 为 `.env.local` 按需填入即可：
+不填写任何密钥即可直接体验全离线 6 道高数/线代/概率图谱示例、端侧双流网络、离线分层提示与「学情报告」离线诊断。若需接入商业模型或托管后端，**既可以直接在手机 App 顶栏点击「设置」填入你自己的 API Key 并一键测试连通（本机私有保存，优先于环境变量）**，也可以复制 [.env.example](.env.example) 为 `.env.local` 按需填入：
 
 | 环境变量 | 说明 |
 | :--- | :--- |

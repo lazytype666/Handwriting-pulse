@@ -1,3 +1,4 @@
+import { getEffectiveEdgeLlmConfig } from '../config/apiConfig';
 import {
   filterSafeHintText,
   levelInstructions,
@@ -48,8 +49,7 @@ export class EdgeHintModelAdapter implements IEdgeHintModelAdapter {
   }
 
   public isReady(): boolean {
-    const edgeUrl = process.env.EXPO_PUBLIC_EDGE_LLM_URL?.trim();
-    if (edgeUrl) return true;
+    if (getEffectiveEdgeLlmConfig()) return true;
     const ctx = this.contextProvider?.();
     return Boolean(ctx?.solutionEntry || ctx?.hitPitfall || ctx?.recognizedLatex);
   }
@@ -70,8 +70,9 @@ export class EdgeHintModelAdapter implements IEdgeHintModelAdapter {
     }
 
     // 2. 若配置了本地局域网/真机端侧小模型端点（如 Ollama qwen2-math:1.5b / deepseek-r1:1.5b），尝试端侧推理
-    const edgeBase = process.env.EXPO_PUBLIC_EDGE_LLM_URL?.trim().replace(/\/+$/, '');
-    const edgeModel = process.env.EXPO_PUBLIC_EDGE_LLM_MODEL?.trim() || 'qwen2-math:1.5b';
+    const edgeCfg = getEffectiveEdgeLlmConfig();
+    const edgeBase = edgeCfg?.base;
+    const edgeModel = edgeCfg?.model ?? 'qwen2-math:1.5b';
     if (edgeBase && params.question.trim()) {
       const endpoint = resolveChatEndpoint(edgeBase, true);
       const controller = new AbortController();

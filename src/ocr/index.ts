@@ -2,6 +2,7 @@ import Constants, { AppOwnership } from 'expo-constants';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import { isHostedGatewayEnabled } from '../agent/backendSession';
+import { getEffectiveVlmConfig } from '../config/apiConfig';
 
 export type OcrSource = 'camera' | 'library';
 
@@ -16,7 +17,7 @@ export const IS_EXPO_GO =
   Constants.appOwnership === AppOwnership.Expo || Boolean(Constants.expoGoConfig);
 
 const MAX_EDGE = 1280;
-const PAGE = '请使用 EAS 开发构建或独立 APK 运行离线 OCR，或在 .env.local 配置商用 VLM API。';
+const PAGE = '请点击顶栏「设置」填入你自己的多模态 API Key（如 qwen-vl-max），或使用独立 APK 运行离线 OCR。';
 
 interface Picked {
   uri: string;
@@ -24,24 +25,10 @@ interface Picked {
   height: number;
 }
 
-/** 是否已配置托管网关、商用/云端或局域网多模态视觉识题模型（VLM）；若只配了统一商用 LLM API 且为多模态模型，也可直接共用 */
+/** 是否已配置托管网关、商用/云端或局域网多模态视觉识题模型（VLM）；优先读取客户端「模型设置」 */
 export function hasConfiguredVlmEndpoint(): boolean {
   if (isHostedGatewayEnabled()) return true;
-  const vlmModel = process.env.EXPO_PUBLIC_VLM_MODEL?.trim();
-  const sharedLlmModel = process.env.EXPO_PUBLIC_LLM_MODEL?.trim();
-  const base =
-    process.env.EXPO_PUBLIC_VLM_BASE_URL?.trim() ||
-    process.env.EXPO_PUBLIC_LLM_BASE_URL?.trim() ||
-    process.env.EXPO_PUBLIC_EDGE_LLM_URL?.trim();
-  const key =
-    process.env.EXPO_PUBLIC_VLM_API_KEY?.trim() ||
-    process.env.EXPO_PUBLIC_LLM_API_KEY?.trim();
-  if (!base) return false;
-  if (vlmModel) return true;
-  if (key && sharedLlmModel && /vl|vision|gemini|gpt-4|gpt-5|claude|qvq|multimodal/i.test(sharedLlmModel)) {
-    return true;
-  }
-  return false;
+  return getEffectiveVlmConfig() !== null;
 }
 
 function permissionError(permission: ImagePicker.PermissionResponse, what: string): Error {
