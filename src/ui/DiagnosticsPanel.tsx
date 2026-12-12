@@ -125,6 +125,12 @@ export function DiagnosticsPanel({
                   <Text style={styles.small}>
                     动量/阻力/对齐　{cognitiveState.momentumM.toFixed(2)} / {cognitiveState.resistanceR.toFixed(2)} / {cognitiveState.alignmentA.toFixed(2)}
                   </Text>
+                  <Text style={styles.small}>
+                    步骤进度　{cognitiveState.matchedStepIndex >= 0 ? `第 ${cognitiveState.matchedStepIndex + 1} 步` : '自由推导'} · {percent(cognitiveState.stepProgress)}
+                  </Text>
+                  <Text style={styles.small}>
+                    锚点缺口 / 歧路　{percent(cognitiveState.anchorGap)} / {percent(cognitiveState.pitfallProb)}
+                  </Text>
                   {!!cognitiveState.recognizedLatex && (
                     <Text numberOfLines={1} style={styles.small}>
                       语法　{latexToReadableMath(cognitiveState.recognizedLatex)}
@@ -167,7 +173,10 @@ export function DiagnosticsPanel({
                       干预倾向 P(t)　{cognitiveState.interventionScore.toFixed(2)} / 阈值 {(interventionThreshold ?? 0.62).toFixed(2)}（惊奇 S={cognitiveState.surpriseScore.toFixed(2)}）
                     </Text>
                     <Text style={styles.readout}>
-                      语法对齐　{cognitiveState.matchedStepIndex >= 0 ? `第 ${cognitiveState.matchedStepIndex + 1} 步` : '自由推导'} · {cognitiveState.recognizedLatex ? latexToReadableMath(cognitiveState.recognizedLatex) : '等待落笔'}
+                      语法对齐　{cognitiveState.matchedStepIndex >= 0 ? `第 ${cognitiveState.matchedStepIndex + 1} 步` : '自由推导'}（推进 {percent(cognitiveState.stepProgress)}） · {cognitiveState.recognizedLatex ? latexToReadableMath(cognitiveState.recognizedLatex) : '等待落笔'}
+                    </Text>
+                    <Text style={styles.readout}>
+                      图谱检测　锚点缺口 {percent(cognitiveState.anchorGap)} · 歧路风险 {percent(cognitiveState.pitfallProb)} · 跨步脉冲 {cognitiveState.stepAdvancePulse.toFixed(2)}
                     </Text>
                   </>
                 )}

@@ -19,5 +19,12 @@ export {
 } from './processKnowledgeTracer';
 export {
   LearningCoachAgentClient,
+  WEAKNESS_LABELS,
   type LearningCoachAdvice,
 } from './coachClient';
+export {
+  deviceSessionManager,
+  getAgentBackendUrl,
+  isHostedGatewayEnabled,
+  type DeviceAuthRecord,
+} from './backendSession';

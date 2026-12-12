@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { StatusBar, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import * as FileSystem from 'expo-file-system/legacy';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
@@ -11,6 +12,7 @@ import {
   type Stroke,
 } from './src/capture';
 import {
+  bootstrapOptionalOnnxAcceleration,
   HandwritingPulseEngine,
   type AnnotationLabel,
   type CompanionMode,
@@ -20,6 +22,7 @@ import { copyToFolder, saveSnapshot } from './src/export';
 import { useHints } from './src/hints';
 import { DEFAULT_THRESHOLDS, type StallEvent } from './src/stalls';
 import { AnnotationCapsule } from './src/ui/AnnotationCapsule';
+import { CoachAgentView } from './src/ui/CoachAgentView';
 import { ConfirmDialog } from './src/ui/ConfirmDialog';
 import { ActionButton } from './src/ui/Controls';
 import { DiagnosticsPanel } from './src/ui/DiagnosticsPanel';
@@ -54,6 +57,7 @@ function Workspace() {
 
   const [saving, setSaving] = useState(false);
   const [copying, setCopying] = useState(false);
+  const [contributing, setContributing] = useState(false);
   const [result, setResult] = useState<ExportResult | null>(null);
   const [diagnostics, setDiagnostics] = useState<Diagnostics>({
     rate: 0,
@@ -77,16 +81,21 @@ function Workspace() {
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [question, setQuestion] = useState('');
   const [prewarmState, setPrewarmState] = useState<'idle' | 'prewarming' | 'ready' | 'offline'>('idle');
-  const [view, setView] = useState<'question' | 'history' | null>(null);
+  const [view, setView] = useState<'question' | 'history' | 'coach' | null>(null);
   const [events, setEvents] = useState<StallEvent[]>([]);
 
-  // 1. 初始化加载本地持久化运动指纹、个性化权重与预温题干图谱缓存
+  // 1. 初始化加载本地持久化运动指纹、个性化权重、数字孪生及可选 Dev Client ONNX 原生加速轨
   useEffect(() => {
     let active = true;
     void engineRef.current.bootstrapStorage().then((profile) => {
       if (!active || !profile) return;
       setCompanionMode(engineRef.current.getCompanionMode());
       setLearnedCount(engineRef.current.getPolicySnapshot().feedbackCount);
+    });
+    void bootstrapOptionalOnnxAcceleration().then((onnxRes) => {
+      if (active && onnxRes.status === 'onnx_active' && onnxRes.adapter) {
+        engineRef.current.registerSyntaxEncoderAdapter(onnxRes.adapter);
+      }
     });
     return () => {
       active = false;
@@ -249,6 +258,27 @@ function Workspace() {
     }
   }
 
+  async function contributeAnnotated() {
+    if (result?.kind !== 'saved' || fileOperation.current) return;
+    fileOperation.current = true;
+    setContributing(true);
+    const saved = { ...result };
+    try {
+      const raw = await FileSystem.readAsStringAsync(saved.receipt.uri);
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const status = await engineRef.current.contributeAnnotatedSnapshot(parsed);
+      setResult({ ...saved, contributionStatus: { ok: status.ok, message: status.message } });
+    } catch (error) {
+      setResult({
+        ...saved,
+        contributionStatus: { ok: false, message: '读取导出文件失败：' + describeError(error) },
+      });
+    } finally {
+      fileOperation.current = false;
+      setContributing(false);
+    }
+  }
+
   return (
     <SafeAreaView style={styles.sheet}>
       <StatusBar hidden />
@@ -259,6 +289,7 @@ function Workspace() {
         <View style={styles.topActions}>
           <ActionButton label={question ? '查看题干' : '题干'} onPress={() => setView('question')} />
           <ActionButton label="历史" onPress={() => setView('history')} />
+          <ActionButton label="学情报告" onPress={() => setView('coach')} />
         </View>
         {!!question && prewarmState !== 'idle' && (
           <View
@@ -391,6 +422,12 @@ function Workspace() {
           onClose={() => setView(null)}
         />
       )}
+      {view === 'coach' && (
+        <CoachAgentView
+          engine={engineRef.current}
+          onClose={() => setView(null)}
+        />
+      )}
       {confirmingClear && (
         <ConfirmDialog
           title="清空画布？"
@@ -412,7 +449,9 @@ function Workspace() {
         <ExportDialog
           result={result}
           copying={copying}
+          contributing={contributing}
           onCopy={saveCopy}
+          onContributeAnnotated={contributeAnnotated}
           onClose={() => {
             if (!fileOperation.current) setResult(null);
           }}

@@ -1,3 +1,4 @@
+import { deviceSessionManager, getAgentBackendUrl } from '../agent/backendSession';
 import {
   filterSafeHintText,
   PREWARM_TIMEOUT_MS,
@@ -734,6 +735,10 @@ export class SolutionCacheManager {
     if (!key) return null;
     if (this.hasPrewarmed(key)) return this.entries.get(key) ?? null;
 
+    const inflight = this.inflightPrewarm.get(key);
+    if (inflight) return inflight;
+
+    const backendBase = getAgentBackendUrl();
     const edgeBase = process.env.EXPO_PUBLIC_EDGE_LLM_URL?.trim().replace(/\/+$/, '');
     const edgeModel = process.env.EXPO_PUBLIC_EDGE_LLM_MODEL?.trim() || 'qwen2-math:1.5b';
 
@@ -741,29 +746,68 @@ export class SolutionCacheManager {
     const cloudKey = process.env.EXPO_PUBLIC_LLM_API_KEY?.trim();
     const cloudModel = process.env.EXPO_PUBLIC_LLM_MODEL?.trim();
 
-    // 优先使用本地/端侧数学强化小模型进行隐私闭环预解，其次使用云端模型
+    // 优先尝试后端托管网关（BR-03：Redis + PostgreSQL 共享图谱缓存命中 <20ms，大幅降低商业 API 重复开销）
+    const useGateway = Boolean(backendBase);
     const useEdge = Boolean(edgeBase);
     const useCloud = !useEdge && Boolean(cloudBase && cloudKey && cloudModel);
-    if (!useEdge && !useCloud) return null;
-
-    const inflight = this.inflightPrewarm.get(key);
-    if (inflight) return inflight;
-
-    const base = useEdge ? edgeBase! : cloudBase!;
-    const model = useEdge ? edgeModel : cloudModel!;
-    const endpoint = resolveChatEndpoint(base, useEdge);
-    const sourceMode: SolutionCacheEntry['sourceMode'] = useEdge ? 'edge_offline' : 'cloud_prewarm';
-
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(useCloud && cloudKey ? { Authorization: 'Bearer ' + cloudKey } : {}),
-    };
-
-    const customTimeout = Number(process.env.EXPO_PUBLIC_EDGE_LLM_TIMEOUT_MS);
-    const timeoutMs =
-      Number.isFinite(customTimeout) && customTimeout >= 5000 ? customTimeout : PREWARM_TIMEOUT_MS;
+    if (!useGateway && !useEdge && !useCloud) return null;
 
     const task = (async () => {
+      if (useGateway && backendBase) {
+        const gwController = new AbortController();
+        const gwTimer = setTimeout(() => gwController.abort(), PREWARM_TIMEOUT_MS);
+        try {
+          const gwHeaders = await deviceSessionManager.getAuthHeaders();
+          const gwResp = await fetch(`${backendBase}/v1/graph/prewarm`, {
+            method: 'POST',
+            signal: gwController.signal,
+            headers: gwHeaders,
+            body: JSON.stringify({ problemText: problemText.trim() }),
+          });
+          if (gwResp.ok) {
+            const gwData = (await gwResp.json()) as {
+              entry?: SolutionCacheEntry;
+              cacheHit?: boolean;
+            };
+            if (gwData.entry && Array.isArray(gwData.entry.steps) && gwData.entry.steps.length > 0) {
+              const normalizedEntry = ensureEntryGraphLogits({
+                ...gwData.entry,
+                problemKey: key,
+                problemText: problemText.trim(),
+                sourceMode: gwData.entry.sourceMode ?? 'cloud_prewarm',
+                updatedAt: Date.now(),
+              });
+              this.entries.set(key, normalizedEntry);
+              this.inflightPrewarm.delete(key);
+              return normalizedEntry;
+            }
+          }
+        } catch {
+          // 后端网关不可达时平滑降级至端侧本地小模型或直连商用 API
+        } finally {
+          clearTimeout(gwTimer);
+        }
+      }
+
+      if (!useEdge && !useCloud) {
+        this.inflightPrewarm.delete(key);
+        return null;
+      }
+
+      const base = useEdge ? edgeBase! : cloudBase!;
+      const model = useEdge ? edgeModel : cloudModel!;
+      const endpoint = resolveChatEndpoint(base, useEdge);
+      const sourceMode: SolutionCacheEntry['sourceMode'] = useEdge ? 'edge_offline' : 'cloud_prewarm';
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(useCloud && cloudKey ? { Authorization: 'Bearer ' + cloudKey } : {}),
+      };
+
+      const customTimeout = Number(process.env.EXPO_PUBLIC_EDGE_LLM_TIMEOUT_MS);
+      const timeoutMs =
+        Number.isFinite(customTimeout) && customTimeout >= 5000 ? customTimeout : PREWARM_TIMEOUT_MS;
+
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
       try {

@@ -2,16 +2,26 @@ import type { Diagnostics, Stroke } from '../capture';
 import type { HintLevel } from '../hints/safety';
 import type { StallEvent, StallType, Thresholds } from '../stalls';
 import {
+  deviceSessionManager,
   extractKnowledgeTags,
+  getAgentBackendUrl,
+  isHostedGatewayEnabled,
   KNOWLEDGE_TAG_LABELS,
   LearningCoachAgentClient,
   ProcessKnowledgeTracer,
   SessionTelemetryAggregator,
+  WEAKNESS_LABELS,
+  type ConceptMasteryState,
   type KnowledgeConceptTag,
   type LearnerCognitiveTwin,
   type LearningCoachAdvice,
   type SessionLearningTelemetry,
 } from '../agent';
+import {
+  bootstrapOptionalOnnxAcceleration,
+  sha256Hex,
+  type OnnxBootstrapResult,
+} from './onnxModelLoader';
 import {
   ANNOTATION_LABEL_ZH,
   AnnotationTracker,
@@ -98,18 +108,22 @@ export interface ProblemCacheOverview {
 export {
   ANNOTATION_LABEL_ZH,
   AnnotationTracker,
+  bootstrapOptionalOnnxAcceleration,
   canonicalizeLineStrokesForNeural,
   COGNITIVE_CATEGORIES,
   COGNITIVE_CATEGORY_ZH,
   COMPANION_MODE_LABELS,
+  deviceSessionManager,
   EdgeHintModelAdapter,
   EdgeInkSyntaxEncoder,
   EdgeNeuralModelRunner,
   extractKnowledgeTags,
   extractSpatialStream,
+  getAgentBackendUrl,
   getSharedNeuralRunner,
   HINT_STYLES,
   HINT_STYLE_LABELS,
+  isHostedGatewayEnabled,
   KNOWLEDGE_TAG_LABELS,
   LearningCoachAgentClient,
   loadPersistedProfile,
@@ -118,6 +132,8 @@ export {
   parseLatexBlocks,
   ProblemIngestorAdapter,
   ProcessKnowledgeTracer,
+  sha256Hex,
+  WEAKNESS_LABELS,
   registerOnnxNativeRuntime,
   SAMPLE_PROBLEMS,
   savePersistedProfile,
@@ -151,6 +167,7 @@ export {
 };
 
 export type {
+  ConceptMasteryState,
   EngineDiagnosticsTick,
   EngineSessionPayload,
   IEdgeHintModelAdapter,
@@ -158,6 +175,7 @@ export type {
   IInkSyntaxEncoderAdapter,
   IProblemIngestorAdapter,
   IStorageAdapter,
+  OnnxBootstrapResult,
 };
 
 interface PendingObservation {
@@ -364,6 +382,26 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     const snapshot = this.buildSessionTelemetrySnapshot();
     const twin = this.knowledgeTracer.getTwin();
     return this.coachClient.requestCoachReport(twin, snapshot);
+  }
+
+  /** 对接 BR-04：从托管后端拉取云端数字孪生并与本地合并落盘 */
+  public async syncCloudTwin(): Promise<LearnerCognitiveTwin | null> {
+    const local = this.knowledgeTracer.getTwin();
+    const cloud = await this.coachClient.fetchCloudTwin(local.userId);
+    if (!cloud) return null;
+    if (cloud.totalSessions >= local.totalSessions) {
+      this.knowledgeTracer.hydrateTwin(cloud);
+      await this.storage.saveLearnerTwin(this.knowledgeTracer.getTwin());
+      return this.knowledgeTracer.getTwin();
+    }
+    return local;
+  }
+
+  /** 对接 FR-05 / BR-05：仅在用户显式同意后上传匿名化 2.0-annotated 训练样本 */
+  public async contributeAnnotatedSnapshot(
+    snapshotPayload: Record<string, unknown>,
+  ): Promise<{ ok: boolean; contributionId?: string; message: string }> {
+    return this.coachClient.uploadAnnotatedSession(snapshotPayload);
   }
 
   public getAnnotationCounts(): Record<AnnotationLabel, number> {

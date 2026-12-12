@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Keyboard,
   KeyboardAvoidingView,
@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
+  isHostedGatewayEnabled,
   parseLatexBlocks,
   SAMPLE_PROBLEMS,
   type HandwritingPulseEngine,
@@ -45,9 +46,23 @@ const OCR_SOURCE_LABEL: Record<string, string> = {
 export function QuestionEditor({ question, engine, onSave, onClose }: Props) {
   const [draft, setDraft] = useState(question);
   const [busy, setBusy] = useState<OcrSource | 'retry' | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [consecutiveFailures, setConsecutiveFailures] = useState(0);
   const [message, setMessage] = useState<Message | null>(null);
   const [lastCropped, setLastCropped] = useState<{ source: OcrSource; uri: string } | null>(null);
   const running = useRef(false);
+
+  useEffect(() => {
+    if (!busy) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = setInterval(() => {
+      setElapsedSec(Math.max(1, Math.floor((Date.now() - started) / 1000)));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [busy]);
 
   const previewBlocks = useMemo(() => parseLatexBlocks(draft.trim()), [draft]);
   const cacheOverview = useMemo(
@@ -55,6 +70,7 @@ export function QuestionEditor({ question, engine, onSave, onClose }: Props) {
     [draft, engine],
   );
   const vlmReady = hasConfiguredVlmEndpoint();
+  const hostedGateway = isHostedGatewayEnabled();
 
   async function recognize(source: OcrSource, reuseCroppedUri?: string) {
     if (running.current) return;
@@ -74,8 +90,10 @@ export function QuestionEditor({ question, engine, onSave, onClose }: Props) {
         if (captured.mode === 'vlm_only') {
           const ingested = await engine.ingestProblemDraftFromImage(captured.uri);
           recognizedText = ingested.problemText;
-          sourceNote =
-            (ingested.ocrSource && OCR_SOURCE_LABEL[ingested.ocrSource]) || OCR_SOURCE_LABEL.vlm_cloud;
+          sourceNote = hostedGateway
+            ? '托管识题网关提取 LaTeX'
+            : (ingested.ocrSource && OCR_SOURCE_LABEL[ingested.ocrSource]) ||
+              OCR_SOURCE_LABEL.vlm_cloud;
         } else if (captured.mlkitText) {
           const ingested = await engine.ingestProblemDraftFromOcr(captured.mlkitText);
           recognizedText = ingested.problemText;
@@ -93,14 +111,21 @@ export function QuestionEditor({ question, engine, onSave, onClose }: Props) {
         return head ? head + '\n\n' + recognizedText : recognizedText;
       });
       setLastCropped(null);
+      setConsecutiveFailures(0);
       setMessage({
         kind: 'info',
         text: `已通过「${sourceNote}」填入预览。请核对公式与上下标后点「完成」，系统将在后台生成解题图谱、动态检测 Logits 与封存答案。`,
       });
     } catch (error) {
+      const nextFails = consecutiveFailures + 1;
+      setConsecutiveFailures(nextFails);
+      const baseMsg = error instanceof Error ? error.message : '识别失败，请重试。';
       setMessage({
         kind: 'error',
-        text: error instanceof Error ? error.message : '识别失败，请重试。',
+        text:
+          nextFails >= 2
+            ? `${baseMsg}（已连续失败 ${nextFails} 次，建议直接在下方输入框粘贴纯文本题干或手动补全公式，一样支持完整解题图谱与离线伴学。）`
+            : baseMsg,
       });
     } finally {
       running.current = false;
@@ -125,14 +150,22 @@ export function QuestionEditor({ question, engine, onSave, onClose }: Props) {
               </Text>
               <View style={styles.ocrRow}>
                 <ActionButton
-                  label={busy === 'camera' ? '识别中…' : '拍照识题'}
+                  label={
+                    busy === 'camera'
+                      ? `识别中${elapsedSec > 0 ? ` ${elapsedSec}s` : ''}…`
+                      : '拍照识题'
+                  }
                   disabled={busy !== null}
                   onPress={() => {
                     void recognize('camera');
                   }}
                 />
                 <ActionButton
-                  label={busy === 'library' ? '识别中…' : '相册识题'}
+                  label={
+                    busy === 'library'
+                      ? `识别中${elapsedSec > 0 ? ` ${elapsedSec}s` : ''}…`
+                      : '相册识题'
+                  }
                   disabled={busy !== null}
                   onPress={() => {
                     void recognize('library');
@@ -140,7 +173,11 @@ export function QuestionEditor({ question, engine, onSave, onClose }: Props) {
                 />
                 {lastCropped && message?.kind === 'error' && (
                   <ActionButton
-                    label={busy === 'retry' ? '重识中…' : '用原裁剪图重识'}
+                    label={
+                      busy === 'retry'
+                        ? `重识中${elapsedSec > 0 ? ` ${elapsedSec}s` : ''}…`
+                        : '用原裁剪图重识'
+                    }
                     disabled={busy !== null}
                     onPress={() => {
                       void recognize(lastCropped.source, lastCropped.uri);
@@ -148,9 +185,14 @@ export function QuestionEditor({ question, engine, onSave, onClose }: Props) {
                   />
                 )}
               </View>
+              {hostedGateway && (
+                <Text style={styles.gatewayBanner}>
+                  已切换至托管网关（隐藏客户端 API Key · 自动复用云端解题图谱共享缓存）
+                </Text>
+              )}
               {IS_EXPO_GO && !vlmReady && (
                 <Text style={styles.notice}>
-                  未配置商用 VLM API（EXPO_PUBLIC_LLM_BASE_URL / EXPO_PUBLIC_LLM_API_KEY / EXPO_PUBLIC_VLM_MODEL）。当前仅支持手填题干或加载下方离线示例。
+                  未配置托管网关或商用 VLM API（EXPO_PUBLIC_AGENT_BACKEND_URL 或 EXPO_PUBLIC_LLM_*）。当前仅支持手填题干或加载下方离线示例。
                 </Text>
               )}
               {message && (
@@ -290,6 +332,17 @@ const styles = StyleSheet.create({
   heading: { fontSize: 19, fontWeight: '700', color: '#203631' },
   help: { color: '#4b605b', fontSize: 13.5, lineHeight: 20 },
   ocrRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  gatewayBanner: {
+    color: '#1e5240',
+    backgroundColor: '#e7f5ee',
+    borderWidth: 1,
+    borderColor: '#b0d4c2',
+    borderRadius: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    fontSize: 12,
+    fontWeight: '600',
+  },
   notice: {
     color: '#6a5220',
     backgroundColor: '#fbf3df',

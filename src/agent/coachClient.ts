@@ -1,5 +1,9 @@
 import { resolveChatEndpoint, type CompletionResponse } from '../hints/safety';
 import {
+  deviceSessionManager,
+  getAgentBackendUrl,
+} from './backendSession';
+import {
   type ConceptMasteryState,
   type LearnerCognitiveTwin,
   type WritingDominantWeakness,
@@ -26,7 +30,7 @@ export interface LearningCoachAdvice {
   generatedAt: number;
 }
 
-const WEAKNESS_LABELS: Record<WritingDominantWeakness, string> = {
+export const WEAKNESS_LABELS: Record<WritingDominantWeakness, string> = {
   concept_gap: '定理切换与起手断链倾向',
   calculation_carelessness: '符号化简与高涂改复算倾向',
   boundary_oversight: '临界条件与分式/零点边界漏讨论',
@@ -64,8 +68,7 @@ function parseCoachJson(raw: string): Partial<{
  */
 export class LearningCoachAgentClient {
   private getBackendUrl(): string | null {
-    const url = process.env.EXPO_PUBLIC_AGENT_BACKEND_URL?.trim().replace(/\/+$/, '');
-    return url && url.length > 0 ? url : null;
+    return getAgentBackendUrl();
   }
 
   private getTopWeakConcepts(twin: LearnerCognitiveTwin, topK = 3): ConceptMasteryState[] {
@@ -84,15 +87,86 @@ export class LearningCoachAgentClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const headers = await deviceSessionManager.getAuthHeaders();
+      const userId = deviceSessionManager.getCachedUserId() ?? twin.userId;
       const resp = await fetch(`${base}/v1/telemetry/session`, {
         method: 'POST',
         signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ telemetry, twin }),
+        headers,
+        body: JSON.stringify({ userId, telemetry, twin }),
       });
       return resp.ok;
     } catch {
       return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 对接 BR-04：从独立智能体后端拉取当前用户的云端数字孪生用于多端恢复 */
+  public async fetchCloudTwin(
+    fallbackUserId?: string,
+    timeoutMs = 8000,
+  ): Promise<LearnerCognitiveTwin | null> {
+    const base = this.getBackendUrl();
+    if (!base) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers = await deviceSessionManager.getAuthHeaders();
+      const userId = deviceSessionManager.getCachedUserId() ?? fallbackUserId;
+      if (!userId) return null;
+      const resp = await fetch(`${base}/v1/twin/${encodeURIComponent(userId)}`, {
+        method: 'GET',
+        signal: controller.signal,
+        headers,
+      });
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as { twin?: LearnerCognitiveTwin } & Partial<LearnerCognitiveTwin>;
+      const twin = data.twin ?? (data.schemaVersion === 'twin-v1' ? (data as LearnerCognitiveTwin) : null);
+      return twin && twin.schemaVersion === 'twin-v1' ? twin : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 对接 FR-05 / BR-05：仅在用户显式勾选授权后，上传匿名化 2.0-annotated 样本包 */
+  public async uploadAnnotatedSession(
+    snapshotPayload: Record<string, unknown>,
+    timeoutMs = 15000,
+  ): Promise<{ ok: boolean; contributionId?: string; message: string }> {
+    const base = this.getBackendUrl();
+    if (!base) {
+      return { ok: false, message: '未配置研究后端地址（EXPO_PUBLIC_AGENT_BACKEND_URL），仅保留本地导出文件。' };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers = await deviceSessionManager.getAuthHeaders();
+      const resp = await fetch(`${base}/v1/dataset/annotated-session`, {
+        method: 'POST',
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify({
+          consentGranted: true,
+          snapshot: snapshotPayload,
+        }),
+      });
+      if (!resp.ok) {
+        return { ok: false, message: `服务器返回异常状态（HTTP ${resp.status}），本地文件已保留。` };
+      }
+      const data = (await resp.json()) as { ok?: boolean; contributionId?: string; qualityPassed?: boolean };
+      return {
+        ok: Boolean(data.ok),
+        contributionId: data.contributionId,
+        message: data.contributionId
+          ? `已匿名同步至研究训练池（编号 ${data.contributionId}）。`
+          : '已匿名同步至研究服务器。',
+      };
+    } catch {
+      return { ok: false, message: '网络连接失败或超时，本地导出文件已安全保留。' };
     } finally {
       clearTimeout(timer);
     }
@@ -115,10 +189,11 @@ export class LearningCoachAgentClient {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
+        const headers = await deviceSessionManager.getAuthHeaders();
         const resp = await fetch(`${backendUrl}/v1/agent/coach-report`, {
           method: 'POST',
           signal: controller.signal,
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({ twin, latestTelemetry }),
         });
         if (resp.ok) {

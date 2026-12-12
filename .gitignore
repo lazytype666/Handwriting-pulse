@@ -43,11 +43,17 @@ temp/
 
 # Python 缓存与本地训练产出的模型权重
 __pycache__/
+.pytest_cache/
 *.pyc
 *.pyo
 ml/runs/
 ml/real_data/
 ml/blind_audit/
+backend/*.db
+backend/*.db-shm
+backend/*.db-wal
+backend/storage/
+!backend/.env.example
 
 # 本地生成的协作/标注 Word 文档（不入 Git 仓库）
 docs/*.docx

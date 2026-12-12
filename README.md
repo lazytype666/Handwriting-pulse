@@ -1,89 +1,58 @@
-# 笔迹脉搏使用手册
+# 笔迹脉搏 · Handwriting Pulse
 
-笔迹脉搏是一张安卓数学草稿纸，你可以填入题目、在屏幕上手写演算，卡住时获得分步提示，写完后回看并导出本次记录。
+> 一张面向大学数学（高等数学、线性代数、概率统计）的**端云协同智能演算草稿纸**：看懂你写到哪一步、分得清你是在深度心算还是真卡壳、忍住绝不直接泄题，并在弱网与断网环境下依然保持端侧独立伴学。
 
-![](https://img.shields.io/badge/%E2%80%A2%20%E2%80%A2%20%E2%80%A2-174C3E?style=flat-square) **安卓数学草稿纸**
+配套文档：[前后端开发需求文档 (Dev PRD)](docs/FULLSTACK_DEV_REQUIREMENTS.md) · [个性化学习智能体说明书](docs/LEARNING_AGENT_SPEC.md) · [数据库交互模式设计](docs/DATABASE_INTERACTION_DESIGN.md) · [后端部署与接口说明](backend/README.md)
 
-- [第一次使用](#第一次使用)
-- [功能指南](#功能指南)
-- [交互设计预览](#交互设计预览)
-- [本地运行与构建](#本地运行与构建)
-- [技术说明](#技术说明)
+---
 
-## 第一次使用
+## 一、我们具体做什么、为什么做、有什么价值
 
-以 **解方程 x² − 5x + 6 = 0** 为例。打开 App 就会进入空白画布。
+* **为什么要做**：做数学推导题时，真正拖慢效率的往往不是完全没学过，而是推到一半卡住却说不清卡在哪。拍照搜题和数学计算笔记直接把答案拍在脸上，容易产生“好像看懂了”的错觉；对话式 AI 需要停笔敲公式或拿套索反复圈选，严重打断心流；传统错题本只记最终对错，丢掉了“当时卡在哪一步变形”的过程信息。
+* **具体做什么**：采用**“云端开局一次编译 + 端侧 `< 1MB` 双小模型实时接管 + 独立学情智能体后端”**的端云协同架构。学生只需像在普通草稿纸上一样自然书写：
+  1. **开局 1 次图谱预解**：拍照裁剪或粘贴任意新题，由多模态/推理模型拆解出每一步的动态采分权重（`stepLogits`）、常见漏项陷阱权重（`pitfallLogits`）、6 风格分级提示并强制封存最终答案（接入托管后端时自动复用 Redis + PostgreSQL 云端共享图谱缓存）。
+  2. **做题全程免圈选无感伴随**：每笔抬手由手机本地 `832.4 KB` INT8 双流网络实时运行——**网络一**识别空间符号软概率与版面骨架并按采分点比对进度（抗潦草连笔误判）；**网络二**融合个人书写快慢基线与单笔形状语义，判别 6 类认知状态，并由**跨步心算保护盾**主动压低正常思考时的误弹窗；真卡壳或踩陷阱时毫秒级递出防剧透 `L0~L3` 分级提示。
+  3. **弱网与断网三级本地自治**：
+     * **导题后断网（飞行模式）**：单题采分权重、陷阱规则与多风格提示均已缓存在本地，演算跟踪与提示 **100% 无损运行**；
+     * **纯离线冷启动**：端侧两个神经网络照常识别算式骨架与个人卡壳节奏，配合内置高数/线代/概率离线题谱、本机 ML Kit 离线识题（APK 构建）与本地领域线索库合成离线 `L0~L3` 提示；
+     * **可选局域网本地小模型**：支持通过 `EXPO_PUBLIC_EDGE_LLM_URL` 接入本机/局域网推理服务，零外网依赖。
+  4. **题后过程性学情沉淀**：单题结束后按推导顺畅度、卡顿与踩坑折算 8 大大学数学考点的 **Process-BKT** 掌握度，沉淀本地数字孪生并按需同步至 FastAPI 后端生成 14 天趋势斜率教练报告。
 
-**添加题干 → 手写演算 → 查看分级提示 → 回看记录**
+---
 
-**直接开始写**可以跳过第 1 步。打开 App 后，在空白画布上选「笔」即可书写。
+## 二、全栈工程架构与已落地模块
 
-1. ![](https://img.shields.io/badge/%E2%80%A2-224F78?style=flat-square) **添加题干。** 点顶部「题干」，在「题干与解题图谱」中输入或粘贴例题，点「完成」。返回画布后，顶部入口会变成「查看题干」。
-2. ![](https://img.shields.io/badge/%E2%80%A2-174C3E?style=flat-square) **手写演算。** 在画布上写下方程，试着把左边拆成两个一次因式。写错时可用「橡皮」擦一部分，或点「撤销」回退一步。
-3. ![](https://img.shields.io/badge/%E2%80%A2-8A5100?style=flat-square) **查看分级提示。** 点画布右上角「我卡住了」，再选「定理 / 思路卡壳」。画布下方会出现 L1 提示卡。等内容加载后，点「再提示一点」可逐步看到更具体的思路，最多到 L3。例题可以离线练习，离线提示可能会给通用思路。
-4. ![](https://img.shields.io/badge/%E2%80%A2-155963?style=flat-square) **回看记录。** 点顶部「历史」。在「本次书写历史」里，可以看到刚才求助的时间和事件类型，主动求助会记为「状态机阻滞」。点「返回画布」继续演算，或用底部「导出」保存这次记录。
+### 1. 移动端前端（React Native + Expo + TypeScript，Expo Go 零原生崩溃兼容）
 
-## 功能指南
+| 模块 | 目录 / 文件 | 已落地能力 |
+| :--- | :--- | :--- |
+| **高频笔迹采集** | [`src/capture/`](src/capture/) | Skia + Worklets UI 线程 `>= 60Hz` 触点采样、单调毫秒时间戳、橡皮擦除、逐笔撤销/重做与清空确认 |
+| **端侧双流神经核** | [`src/engine/`](src/engine/) | 10 通道 `EdgeMathGraphNet` + 7 类 `StrokeGraphEdgeHead` + TAMER 语法束归并；连续软后验 `graphLogits.ts` 比对；14 维因果 `CognitiveStateNet` + 心算保护盾；7 维上下文 LinUCB 6 风格路由；`832.4 KB` 纯 TS INT8 权重包 [`edgeNeuralWeights.ts`](src/engine/edgeNeuralWeights.ts) |
+| **可选 ONNX 原生加速** | [`onnxSyntaxAdapter.ts`](src/engine/onnxSyntaxAdapter.ts)、[`onnxModelLoader.ts`](src/engine/onnxModelLoader.ts) | 非 Expo Go 构建支持按纯 TS **SHA-256** 校验热下发 `edge_math_encoder.onnx` 与 `edge_math_coverage_decoder.onnx`（CoMER Coverage 自回归解码）；Expo Go 自动回退纯 TS 核 |
+| **学情报告中心（FR-01）** | [`src/ui/CoachAgentView.tsx`](src/ui/CoachAgentView.tsx) | 累计会话/完题概览、8 大考点 Process-BKT 进度条（高亮薄弱 Top 3）、6 项书写与心算习惯仪表盘、三级降级可勾选教练诊断卡与云端孪生恢复 |
+| **图谱对齐诊断（FR-02）** | [`src/ui/DiagnosticsPanel.tsx`](src/ui/DiagnosticsPanel.tsx) | 实时展示当前匹配步骤、推进度 `stepProgress`、关键锚点缺口 `anchorGap`、实时歧路概率 `pitfallProb` 与跨步脉冲 |
+| **识题与托管网关（FR-03）** | [`src/ui/QuestionEditor.tsx`](src/ui/QuestionEditor.tsx)、[`src/agent/backendSession.ts`](src/agent/backendSession.ts) | 匿名 `device_uuid` 自动换取短期 JWT；配置后端后自动切换托管 VLM 识题与云端共享图谱缓存；支持裁剪图一键重识计时与连续失败引导 |
+| **脱敏导出与贡献（FR-05）** | [`src/ui/ExportDialog.tsx`](src/ui/ExportDialog.tsx)、[`src/export/`](src/export/) | 导出 `v2.0-annotated` JSON；提供默认关闭的显式勾选开关，授权后同步去身份样本至研究服务器 |
 
-### 手写草稿
+### 2. 独立智能体后端与数据库交互模式（FastAPI + PostgreSQL 16 + Redis 7）
 
-- 用「笔」书写，用「橡皮」擦除。题干可以留空。
-- 「撤销」按操作逐步回退，擦除也可以撤销。「重做」依次恢复已撤销的操作。撤销后开始新的笔画，会舍弃原有的重做记录。
-- 底部「清空」需要确认。它会删除画布笔迹和撤销、重做记录，收起当前提示，并重置本次认知状态和微标注。**清空后不能撤销，已保存的题干和本次卡壳事件仍会保留。**
+后端工程位于 [`backend/`](backend/)，本地未配置 PostgreSQL / Redis 时自动无缝运行于 SQLite WAL + 进程内 LRU 缓存，配置环境变量或 `docker compose up -d` 即可切换至生产级 PostgreSQL 16 + Redis 7：
 
-### 题干与拍照识题
+* **身份与跨设备合并 (`BR-01`)**：`POST /v1/auth/device-session`、`/v1/auth/refresh`、`/v1/auth/bind`（单事务原子迁移合并匿名设备的历史会话与数字孪生）+ 单设备滑动窗口限流。
+* **幂等过程遥测入库 (`BR-02`)**：`POST /v1/telemetry/session` 启用 Pydantic `extra="forbid"` 从协议层拦截任何原始 `(x, y, t)` 坐标；单事务内按 `session_id` 执行 `ON CONFLICT DO NOTHING` 幂等插入并递增 `server_twin_version`，写后失效 Redis 读缓存。
+* **共享图谱缓存与 VLM 代理 (`BR-03`)**：`POST /v1/graph/prewarm` 采用 **Read-Through + Write-Through + Single-Flight** 架构（Redis 热缓存 → PostgreSQL `solution_graph_cache` 递增 `hit_count` → 商业 LLM/领域编译器写穿回填），`POST /v1/vlm/recognize` 隐藏前端商业 API Key。
+* **14 天趋势诊断与多端恢复 (`BR-04`)**：`POST /v1/agent/coach-report` 聚合近 14 天同考点会话计算近 7 天 vs 前 7 天周环比斜率（涂改率/边界长停/动量变化）；`GET /v1/twin/{user_id}` 带越权保护（403）与 Cache-Aside 缓存。
+* **授权样本冷存储与 BKT-EM 校准 (`BR-05`)**：`POST /v1/dataset/annotated-session` 强校验显式授权、自动剥离姓名/学号/班级/手机号/邮箱后落盘冷存储并写入 `dataset_contributions`；配套周级离线导出与 8 考点 Process-BKT EM 校准脚本 [`backend/scripts/weekly_retrain_and_bkt_em.py`](backend/scripts/weekly_retrain_and_bkt_em.py)。
 
-点顶部「题干」或「查看题干」。可以输入或粘贴自己的题目，也可以点编辑器内的预设示例，体验随 App 内置的离线解题图谱。编辑器里的「清空」只清除正在编辑的文字，点「完成」才会保存，点「取消」则保留之前的题干。
+> 6 张表完整 ER 图与 5 种数据库交互时序详见 [DATABASE_INTERACTION_DESIGN.md](docs/DATABASE_INTERACTION_DESIGN.md) 与 [001_init_schema.sql](backend/sql/001_init_schema.sql)。
 
-配置兼容的视觉模型（VLM）后，Expo Go、开发构建和独立 APK 都能识题。未配置视觉模型时，开发构建和独立 APK 可使用本机 ML Kit。识题步骤如下：
+---
 
-1. 点「拍照识题」或「相册识题」，按系统提示授予相机或照片权限。
-2. 拍摄或选择图片后，在裁剪界面框出题目区域。取消拍摄、选图或裁剪会保留现有题干。
-3. 识别完成后，文字会追加到编辑框。对照下方「题干排版预览」核对分式、根号、上下标和符号，改好后点「完成」。如果视觉识别失败且编辑器保留了裁剪图，可点「用原裁剪图重识」。
+## 三、本地快速运行
 
-视觉识题会把裁剪后的图片发给配置的模型服务。使用本机 ML Kit 时，图片在设备上处理，印刷体文字更适合这一模式。Expo Go 未配置视觉模型时，可以手动填写题干或加载离线示例。
+### 1. 启动安卓移动端（Expo Go 扫码即用）
 
-保存题干后，App 会在后台准备题目的解题图谱。重新打开「查看题干」时，如果图谱已缓存，编辑器会显示「解题图谱已缓存」、步骤数和易错点检查数。预设示例自带离线图谱。
-
-### 分级提示
-
-- **主动求助**时，点画布右上角「我卡住了」，按情况选「定理 / 思路卡壳」或「算式 / 化简受阻」。App 会记录这次求助，并显示一张 L1 提示卡。
-- **自动提示**会在系统检测到停顿后涂改、持续减速或状态机阻滞时出现。触发后，提示卡直接出现在画布下方。自动提示可以从「微轻推 L0」或 L1 开始。
-- **逐层查看**时，L0 可点「展开 L1 思路」，L1 和 L2 可点「再提示一点」。每层内容就绪后约 8 秒自动收起，也可以点「收起」或「我在想，别打扰」。
-- **想安静演算**时，可以点画布右上角「心算勿扰」，标记正在思考。提示卡上显示「当前为离线提示」时，仍可继续查看下一层。
-
-以 **x² − 5x + 6 = 0** 为例，三层提示可以这样逐步展开。这里的文案用于说明层级，实际内容随题目和提示来源而变。
-
-| 层级 | 作用 | 示例 |
-| --- | --- | --- |
-| **L1** | 给一个方向 | 试着用因式分解，把左边写成两个一次因式的乘积。 |
-| **L2** | 建议下一步 | 找两个数，让它们的和等于 −5、积等于 6，再填入 `(x + a)(x + b)`。 |
-| **L3** | 串起推理 | 写成 `(x − 2)(x − 3) = 0` 后，利用乘积为零的条件，分别令两个因式等于零再求解。 |
-
-### 本次复盘与导出
-
-顶部「历史」按最近记录在前的顺序显示本次卡壳事件及时间，并汇总各类型的次数。一次求助或触发对应一条事件，同一张卡片升级提示层级不会新增事件。撤销笔画和清空画布后，已经记录的卡壳事件仍可回看和导出。记录反映书写或求助情况，不能用来判断知识点掌握程度。
-
-1. 点底部「导出」。看到「笔迹已导出」后，可查看应用文档目录中的文件地址、笔数、采样点数与卡壳次数。
-2. 点「另存到手机文件夹」，在安卓目录选择器中选一个文件夹。另存后可用手机的文件应用找到 JSON 副本。
-3. 点「返回画布」继续书写。需要保留这次演算时，请在离开或重新加载 App 前导出。JSON 会包含题干、当前笔迹、卡壳事件及相关会话数据。
-
-## 交互设计预览
-
-`ink-pulse-design.html` 是独立的可点击原型，目前保存在本地工作区。已有该文件的读者可用浏览器打开，用鼠标或触控在点阵纸面上演算。安卓版的操作见[功能指南](#功能指南)。
-
-| 原型界面 | 从哪里进入 | 可以体验什么 |
-| --- | --- | --- |
-| 手写草稿 | 打开设计稿 | 在点阵纸上写、擦、撤销或重做。预填题目和笔迹供演示。 |
-| 题干编辑 | 点草稿页上方的题干卡片 | 修改题目，或点「拍照识题」「相册识题」追加示例文字，模拟 OCR。 |
-| 分级提示 | 点草稿页底部「给我一点提示」 | 查看三层固定文案。桌面侧栏的「模拟停顿后涂改」可演示底部提醒与手动展开。 |
-| 复盘与导出 | 点右上角「复盘」或「导出」 | 看提示事件及查看层级，或下载原型的 JSON 文件。 |
-
-## 本地运行与构建
-
-### 在安卓设备上运行
-
-准备 npm 和仓库支持的 Node.js 版本（22.13+ 的 22.x、24.3+ 的 24.x，或 26 及以上）。安卓手机或平板使用与 **Expo SDK 58** 兼容的 Expo Go。让设备和电脑连接到同一个可互访的网络。
+准备 Node.js 24.x 与 npm，手机安装对应 Expo SDK 58 的 Expo Go 并与电脑处于同一局域网：
 
 ```sh
 git clone https://github.com/lazytype666/Handwriting-pulse.git
@@ -93,113 +62,54 @@ npm run typecheck
 npm start
 ```
 
-在 Expo Go 中扫描终端显示的二维码。已有仓库可以直接从仓库根目录执行 `npm install` 及后续命令。[Expo Go 下载页](https://expo.dev/go?sdkVersion=58&platform=android&device=true)
+不填写任何密钥即可直接体验全离线 6 道高数/线代/概率图谱示例、端侧双流网络、离线分层提示与「学情报告」离线诊断。若需接入托管后端或商业模型，复制 [.env.example](.env.example) 为 `.env.local` 按需填入即可：
 
-| 运行方式 | 画布、提示、历史和导出 | 拍照与相册识题 | 启动方式 |
-| --- | --- | --- | --- |
-| Expo Go | 支持 | 配置 VLM 后可用 | `npm start` 后扫码 |
-| EAS 开发构建 | 支持 | 可用 VLM 或本机 ML Kit | 安装 `development` APK，连接 `npm run start:dev` 启动的开发服务 |
-| 独立 APK | 支持 | 可用 VLM 或本机 ML Kit | 安装 `preview` APK 后直接打开，离线功能无需连接开发电脑 |
+| 环境变量 | 说明 |
+| :--- | :--- |
+| `EXPO_PUBLIC_AGENT_BACKEND_URL` | （推荐生产方式）FastAPI 托管网关与智能体后端地址（如 `http://192.168.x.x:8000`），启用后前端免配明文 API Key |
+| `EXPO_PUBLIC_LLM_BASE_URL` / `KEY` / `MODEL` | （可选直连方式）OpenAI 兼容商业大模型，供无独立后端时直接识题、预解图谱与生成诊断 |
+| `EXPO_PUBLIC_VLM_MODEL` | （可选）单独指定视觉识题模型（默认与上方 Base URL / Key 共用） |
+| `EXPO_PUBLIC_EDGE_LLM_URL` | （可选）本地或局域网模型地址（如 Ollama `http://auto:11434`） |
+| `EXPO_PUBLIC_ONNX_MODEL_BASE_URL` | （可选，仅 Dev Client / APK）ONNX 模型热下发基址与 SHA-256 校验值 |
 
-### 构建安卓 APK
+### 2. 启动独立 FastAPI 后端
 
-在已安装依赖的仓库根目录运行。首次使用 EAS 时，用自己的 Expo 账户登录并关联项目，按构建提示配置安卓签名。
+```sh
+# 方式 A：本地零配置启动（自动使用 SQLite WAL + 进程内 LRU 缓存）
+cd backend
+pip install -r requirements.txt
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+# 方式 B：PostgreSQL 16 + Redis 7 + FastAPI 一键容器化启动
+cd backend
+docker compose up -d
+
+# 运行后端全链路集成测试（覆盖 BR-01 ~ BR-05）
+pytest backend/tests/test_api_e2e.py -v
+```
+
+---
+
+## 四、模型实测基准与工程校验状态
+
+| 模块 | 当前状态 | 关键指标与验证结果 |
+| :--- | :--- | :--- |
+| **10 通道 `EdgeMathGraphNet` + `StrokeGraphEdgeHead`** | **已完成训练与双端量化** | 基于 Google MathWriting 2024（`32,000` 训练 / `1,600` 验证 / `4,000` 留出测试 + `2,000` 笔画边图样本）训练：`real_val_CER = 0.2571`、`Edge_Val_Acc = 98.61%`；4K 测试集 `Greedy_CER = 0.2741`。TS INT8 权重包体积 **`832.4 KB`**，单次 TS 编码平均约 `26.8 ms` |
+| **可选 `CoverageMathSeq2SeqDecoder`** | **PyTorch / ONNX 已导出校验** | 参数 `0.65M`（`2534.7 KB` ONNX，ORT 最大数值差 `4.77e-06`），前端已通过 `onnxModelLoader.ts` 支持 SHA-256 校验热加载 |
+| **14 维图谱融合 `CognitiveStateNet`** | **端到端贯通；待真人数据微调** | PyTorch ↔ ORT 差 `1.43e-06`，Pure-TS 6 分类预测一致 `6/6`，单窗耗时 **`1.4~1.5 ms`**；当前基于合成轨迹验证，后续将通过 `BR-05` 收集真实人类 `2.0-annotated` 会话做留一交叉验证微调 |
+| **全栈前后端与数据库闭环** | **全部自检通过** | 前端 `npm run typecheck`（`tsc --noEmit`）0 报错；后端 `pytest backend/tests/test_api_e2e.py` 全用例通过（覆盖 JWT 鉴权、422 坐标拦截、幂等入库、两级共享图谱缓存、14 天周环比诊断、跨设备账号合并与 PII 脱敏） |
+
+---
+
+## 五、打包安卓 APK
+
+应用包名 `app.inkpulse.notebook`（`eas.json` 已预置 `development` 与 `preview` 配置）：
 
 ```sh
 npm install --global eas-cli
 eas login
-eas whoami
 eas init
-```
-
-用于开发调试：
-
-```sh
-eas build --platform android --profile development
-```
-
-安装构建生成的 APK 后，在仓库根目录启动开发服务：
-
-```sh
-npm run start:dev
-```
-
-用于独立安装体验：
-
-```sh
 eas build --platform android --profile preview
 ```
-
-构建完成后，从构建详情页下载 APK。当前安卓包名为 `app.inkpulse.notebook`，应用版本为 `1.2.0`，安卓版本号为 `3`。更新同包名的应用时继续使用原签名。构建配置见 [eas.json](eas.json)。[Expo 安卓 APK 指南](https://docs.expo.dev/build-reference/apk/)
-
-## 技术说明
-
-<details>
-<summary>配置在线题目提示、视觉识题与可选服务</summary>
-
-将 [.env.example](.env.example) 复制为 `.env.local`，填写下面三项，再重启开发服务并重载 App。全部留空即可体验内置离线提示。
-
-| 环境变量 | 值 |
-| --- | --- |
-| `EXPO_PUBLIC_LLM_BASE_URL` | 兼容 Chat Completions 的服务基址，含服务商要求的版本前缀。App 会追加 `/chat/completions` |
-| `EXPO_PUBLIC_LLM_API_KEY` | 演示服务密钥 |
-| `EXPO_PUBLIC_LLM_MODEL` | 服务商提供的模型标识。支持视觉的模型可兼用于识题 |
-| `EXPO_PUBLIC_VLM_MODEL` | 可选的专用识题模型。可用 `EXPO_PUBLIC_VLM_BASE_URL` 和 `EXPO_PUBLIC_VLM_API_KEY` 覆盖服务基址和密钥 |
-| `EXPO_PUBLIC_EDGE_LLM_URL`、`EXPO_PUBLIC_EDGE_LLM_MODEL` | 可选的本机或局域网模型配置 |
-| `EXPO_PUBLIC_AGENT_BACKEND_URL` | 可选的学习智能体后端地址。详见[前后端开发文档](docs/FULLSTACK_DEV_REQUIREMENTS.md) |
-
-配置完成后，保存自定义题目可能在后台把题干文本发给模型服务，以准备解题步骤。请求在线提示时还可能发送事件摘要、局部识别算式和匹配步骤序号。提示请求不会发送原始笔迹坐标。视觉识题会把裁剪图发给配置的模型服务。本机 ML Kit 路径在设备上处理图片，配置了文本服务时可用识别文本辅助公式修复。在线提示请求超时或配置缺失时可使用离线提示。已匹配的内置解题图谱或缓存思路也可以先行显示。
-
-`EXPO_PUBLIC_*` 会打包进客户端，公开分发的 APK 应省略服务密钥。使用 EAS 做受控在线演示时，可在 Expo 项目的 `preview` 环境中配置限额密钥。仓库中的忽略规则会排除本机 `.env.local`。
-
-</details>
-
-<details>
-<summary>采样诊断与触发条件</summary>
-
-点画布上的「采样诊断」打开详情。诊断显示最近一秒收到的触点数和采样间隔。「实时特征」可查看停顿、涂改、速度比和冷却。详情中的滑块用于调整停顿阈值、速度比例和冷却时长。
-
-- **停顿涂改**可以用这组动作观察。写一行算式，抬笔停顿至少 3 秒，用「橡皮」擦掉其中一段，在停顿结束后 3 秒内切回「笔」，在刚擦的位置落笔重写。
-- **速度骤降**在持续落笔移动时判定。默认比较最近 1 秒书写速度和最近 30 秒内的个人基线，低于基线的 30% 且持续一小段时间才会触发。默认规则冷却为 10 秒，单纯抬笔思考不会触发减速规则。
-
-早期 OPD2506 平板采集测试中，120 Hz 与 60 Hz 模式的自动划线分别收到 115–122、59–62 点/秒。数字描述触点送达速率。实际渲染帧率和进程内存需要单独测量。
-
-</details>
-
-<details>
-<summary>导出格式、端侧引擎与模型状态</summary>
-
-- [笔迹采集](src/capture/)使用 Gesture Handler、Reanimated 和 Worklets 接收触点，由 Skia 绘图。[书写规则](src/stalls/)维护速度滑窗、停顿涂改和冷却。
-- [端侧引擎](src/engine/)把笔迹语义编码、书写状态推断和个性化提示路由接入安卓 App。[内置示例](src/engine/sampleProblems.ts)收录六道带离线图谱的高数、线代和概率题。状态模型的阶段性训练结果来自合成会话，真实书写数据上的微调与评测仍待完成。训练和评测入口见 [模型说明](ml/README.md)。
-- [拍照与相册识题](src/ocr/)使用系统拍照或选图、裁剪和图片缩放。配置 VLM 时优先走视觉识别，否则带原生模块的构建可使用本机中文 ML Kit。
-- [会话导出](src/export/)使用 `2.0-annotated` 格式。JSON 中的 `strokes` 保留当前笔画和擦除操作，`stallEvents` 保留卡壳事件，`annotations` 和 `stateTrace` 保存本次微标注与降采样状态轨迹，`cognitiveSession` 包含题干、引擎会话摘要、`learningTelemetry` 和 `learnerTwin`。触点时间 `t` 和事件时间 `startedAt` 使用 Unix 毫秒。
-
-</details>
-
-<details>
-<summary>真机验收要点</summary>
-
-- 分别验证配置 VLM 的 Expo Go 和使用本机 ML Kit 的 APK。检查权限、裁剪取消、结果追加及视觉识别失败后的原图重识。
-- 断网后触发提示并逐层升级。配置在线服务时，再验证题干关联提示、超时和离线回退。
-- 撤销擦除、重做，再清空画布。比对「历史」和另存的 JSON，确认卡壳事件仍在。
-- 在手机竖屏和平板横竖屏打开题干键盘、提示、历史和导出，确认内容可滚动、操作按钮可触及。
-
-</details>
-
-<details>
-<summary>端侧架构、智能体与阶段性基准</summary>
-
-当前版本的端侧引擎包含 10 通道笔迹编码和 7 类笔画边关系推理、图谱易错点匹配、14 维书写状态机及个性化提示路由。学习智能体将过程性指标用于知识追踪和本地学习画像。可选 ONNX 解码需要在原生构建中接入对应运行时。实现范围与后续工作见[前后端开发文档](docs/FULLSTACK_DEV_REQUIREMENTS.md)和[智能体技术说明](docs/LEARNING_AGENT_SPEC.md)。
-
-以下为项目已有的 RTX 5060 CUDA 与 TypeScript 阶段性评测结果。
-
-| 模块 | 当前状态 | 实测关键指标与说明（RTX 5060 CUDA + Pure-TS 验证） |
-| :--- | --- | :--- |
-| **10 通道 `EdgeMathGraphNet` + `StrokeGraphEdgeHead`** | **已完成训练与双端量化** | 基于 Google MathWriting 2024（`32,000` 训练 / `1,600` 验证 / `4,000` 留出测试 + `2,000` 笔画边图样本）训练 20 Epoch：`real_val_CER = 0.2571`、`Edge_Val_Acc = 98.61%`；4K 留出真实测试集 `Greedy_CER = 0.2741`、`TAMER Beam4 CER = 0.2771`。TS INT8 权重包 [edgeNeuralWeights.ts](src/engine/edgeNeuralWeights.ts) 体积 **`832.4 KB`**；PyTorch ↔ Pure-TS 10 通道语义最大差 `0.1141`、EdgeHead 概率差 `0.0071`（`cls_match=3/3`），单次 TS 编码平均约 `26.8 ms` |
-| **可选 `CoverageMathSeq2SeqDecoder`** | **PyTorch/ONNX 已导出校验** | 参数 `0.65M`（6 Epoch `ce_loss = 0.5189 → 0.1498`），导出 `ml/runs/onnx/edge_math_coverage_decoder.onnx` 体积 `2534.7 KB`（ORT 最大差 `4.77e-06`）；[OnnxEdgeSyntaxAdapter](src/engine/onnxSyntaxAdapter.ts) 已落地并兼容 Expo Go 回退 |
-| **14 维图谱融合 `CognitiveStateNet`** | **已贯通闭环；待真人数据微调** | PyTorch ↔ ORT 误差 `1.43e-06`，PyTorch ↔ Pure-TS 6 分类预测一致 `6/6`（`prob_diff = 0.0000`、`mra_diff = 0.0012`），单窗耗时 **`1.4~1.5 ms`**。注：目前 Stage 3 使用合成标注会话训练，后续需采集真实人类 `2.0-annotated` 数据替换并跑 LOUO-CV |
-| **图谱动态 Logits 与 `src/agent/`** | **端侧核已贯通，UI/后端见 PRD** | 任意自定义新题 `pitfallLogits`、`graphStepStagnationStall`、Process-BKT 与 `offline_heuristic` 教练建议均通过 Node 端到端断言，`npm run typecheck` 零报错 |
-
-</details>
 
 [贡献指南](CONTRIBUTING.md) · [MIT 许可证](LICENSE)

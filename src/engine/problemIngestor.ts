@@ -1,4 +1,5 @@
 import * as FileSystem from 'expo-file-system/legacy';
+import { deviceSessionManager, getAgentBackendUrl } from '../agent/backendSession';
 import {
   isLocalModelUrl,
   resolveChatEndpoint,
@@ -222,13 +223,14 @@ export class ProblemIngestorAdapter implements IProblemIngestorAdapter {
     imageUri: string,
     hintMlkitText?: string,
   ): Promise<IngestedProblemResult> {
+    const backendBase = getAgentBackendUrl();
     const conn = resolveVlmConnection();
-    if (!conn) {
+    if (!backendBase && !conn) {
       if (hintMlkitText?.trim()) {
         return this.refineOcrText(hintMlkitText);
       }
       throw new Error(
-        '未配置视觉识题 API（请在 .env.local 配置 EXPO_PUBLIC_VLM_MODEL 与商用 LLM Base URL / API Key）。',
+        '未配置托管后端或视觉识题 API（请在 .env.local 配置 EXPO_PUBLIC_AGENT_BACKEND_URL 或商用 VLM 环境变量）。',
       );
     }
 
@@ -239,6 +241,46 @@ export class ProblemIngestorAdapter implements IProblemIngestorAdapter {
       });
       const ext = dataUrl.toLowerCase().endsWith('.png') ? 'png' : 'jpeg';
       dataUrl = `data:image/${ext};base64,${base64}`;
+    }
+
+    // 优先走后端托管 VLM 代理（BR-03：前端免打包明文 API Key + 服务端限流与尺寸校验）
+    if (backendBase) {
+      const gwController = new AbortController();
+      const gwTimer = setTimeout(() => gwController.abort(), COMMERCIAL_VLM_TIMEOUT_MS);
+      try {
+        const headers = await deviceSessionManager.getAuthHeaders();
+        const gwResp = await fetch(`${backendBase}/v1/vlm/recognize`, {
+          method: 'POST',
+          signal: gwController.signal,
+          headers,
+          body: JSON.stringify({ imageDataUrl: dataUrl }),
+        });
+        if (gwResp.ok) {
+          const gwData = (await gwResp.json()) as { problemText?: string; confidence?: number };
+          if (typeof gwData.problemText === 'string' && gwData.problemText.trim()) {
+            const ingested = await this.ingestFromText(gwData.problemText.trim(), 'vlm_cloud', true);
+            return {
+              ...ingested,
+              confidence: typeof gwData.confidence === 'number' ? gwData.confidence : 0.96,
+              needsUserConfirm: true,
+            };
+          }
+        }
+      } catch {
+        // 托管网关不可达时，若配置了前端直连 VLM 则平滑降级
+      } finally {
+        clearTimeout(gwTimer);
+      }
+      if (!conn) {
+        if (hintMlkitText?.trim()) {
+          return this.refineOcrText(hintMlkitText);
+        }
+        throw new Error('托管识题网关暂时不可用或超时，请点「用原裁剪图重识」或直接粘贴题目。');
+      }
+    }
+
+    if (!conn) {
+      throw new Error('未配置可用的视觉识题服务。');
     }
 
     const endpoint = resolveChatEndpoint(conn.base, conn.isLocal);

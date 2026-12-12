@@ -1,6 +1,7 @@
 import Constants, { AppOwnership } from 'expo-constants';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
+import { isHostedGatewayEnabled } from '../agent/backendSession';
 
 export type OcrSource = 'camera' | 'library';
 
@@ -23,8 +24,9 @@ interface Picked {
   height: number;
 }
 
-/** 是否已配置商用/云端或局域网多模态视觉识题模型（VLM）；若只配了统一商用 LLM API 且为多模态模型，也可直接共用 */
+/** 是否已配置托管网关、商用/云端或局域网多模态视觉识题模型（VLM）；若只配了统一商用 LLM API 且为多模态模型，也可直接共用 */
 export function hasConfiguredVlmEndpoint(): boolean {
+  if (isHostedGatewayEnabled()) return true;
   const vlmModel = process.env.EXPO_PUBLIC_VLM_MODEL?.trim();
   const sharedLlmModel = process.env.EXPO_PUBLIC_LLM_MODEL?.trim();
   const base =
