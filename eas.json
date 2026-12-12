@@ -16,6 +16,15 @@
       "android": {
         "buildType": "apk"
       }
+    },
+    "production": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_NO_DOTENV": "1"
+      }
     }
   }
 }

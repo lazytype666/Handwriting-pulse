@@ -73,7 +73,17 @@ npm start
 | `EXPO_PUBLIC_EDGE_LLM_URL` | （可选）本地或局域网模型地址（如 Ollama `http://auto:11434`） |
 | `EXPO_PUBLIC_ONNX_MODEL_BASE_URL` | （可选，仅 Dev Client / APK）ONNX 模型热下发基址与 SHA-256 校验值 |
 
-### 2. 启动独立 FastAPI 后端
+### 2. 本地打包正式签名 Android APK（无需云端排队）
+
+项目已内置 Expo 原生配置插件 [`plugins/withPenPulseAndroid.js`](plugins/withPenPulseAndroid.js)（自动注入 ML Kit 离线中文 OCR 反射防混淆规则、`usesCleartextTraffic`、Windows 短路径 CMake 编译与真机双架构 `arm64-v8a + armeabi-v7a`），以及一键构建脚本 [`scripts/build-release-apk.ps1`](scripts/build-release-apk.ps1)（默认 `EXPO_NO_DOTENV=1` 避免打包进私人 Key）：
+
+```powershell
+# 需本机已安装 JDK 17 与 Android SDK（设置 ANDROID_HOME / JAVA_HOME）
+# 可选传入正式签名证书环境变量 PENPULSE_KEYSTORE_PATH / PENPULSE_STORE_PASSWORD / PENPULSE_KEY_PASSWORD
+.\scripts\build-release-apk.ps1
+```
+
+### 3. 启动独立 FastAPI 后端
 
 ```sh
 # 方式 A：本地零配置启动（自动使用 SQLite WAL + 进程内 LRU 缓存）
