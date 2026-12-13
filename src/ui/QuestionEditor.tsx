@@ -16,7 +16,6 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { getApiCapabilitySnapshot, subscribeApiConfig } from '../config/apiConfig';
 import {
-  parseLatexBlocks,
   SAMPLE_PROBLEMS,
   type HandwritingPulseEngine,
 } from '../engine';
@@ -27,9 +26,8 @@ import {
   recognizeRawTextWithMlKit,
   type OcrSource,
 } from '../ocr';
-import { latexToReadableMath } from '../utils/mathFormat';
 import { ActionButton } from './Controls';
-import { MathFormulaView, MathRichText } from './MathFormulaText';
+import { MathRichText } from './MathFormulaText';
 
 type Props = {
   question: string;
@@ -102,7 +100,7 @@ export function QuestionEditor({
     return () => clearInterval(timer);
   }, [busy]);
 
-  const previewBlocks = useMemo(() => parseLatexBlocks(draft.trim()), [draft]);
+  const [editing, setEditing] = useState(!question.trim());
   const cacheOverview = useMemo(
     () => (draft.trim() && engine ? engine.getProblemCacheOverview(draft) : null),
     [draft, engine],
@@ -118,7 +116,6 @@ export function QuestionEditor({
       const captured = await captureProblemForIngest(source, reuseCroppedUri);
       if (captured === null) return;
       const stablePhotoUri = await persistProblemPhoto(captured.uri);
-      setPhotoUri(stablePhotoUri);
       setLastCropped({ source, uri: stablePhotoUri });
 
       let recognizedText = captured.mlkitText ?? '';
@@ -164,6 +161,8 @@ export function QuestionEditor({
         throw new Error('未能提取出有效题干，请让题目占满画面或保持清晰后重试。');
       }
 
+      setPhotoUri(stablePhotoUri);
+      setEditing(false);
       setDraft((previous) => {
         const head = previous.trimEnd();
         return head ? head + '\n\n' + recognizedText : recognizedText;
@@ -173,7 +172,7 @@ export function QuestionEditor({
       setCap(getApiCapabilitySnapshot());
       setMessage({
         kind: 'info',
-        text: `已通过「${sourceNote}」填入预览并保留原题照片。核对公式无误后点「完成」，原题照片将自动悬浮在画布上供对照，后台同步编译解题图谱。`,
+        text: `已通过「${sourceNote}」填入预览并保留原题照片。核对公式无误后点「完成」，可在浮窗中点「看原图」对照，后台同步编译解题图谱。`,
       });
     } catch (error) {
       const nextFails = consecutiveFailures + 1;
@@ -301,13 +300,35 @@ export function QuestionEditor({
                   <View style={styles.photoMeta}>
                     <Text style={styles.photoTitle}>已保存裁剪原题照片</Text>
                     <Text style={styles.photoSub}>
-                      点「完成」后将自动以悬浮窗形式挂在画布上，可拖拽移动、缩放或收起。
+                      完成后默认显示公式，点「看原图」即可对照。
                     </Text>
                     <View style={styles.photoActions}>
                       <ActionButton label="移除原图" onPress={() => setPhotoUri(null)} />
                     </View>
                   </View>
                 </View>
+              )}
+
+              {!!draft.trim() && (
+                <View style={styles.previewBox}>
+                  <Text style={styles.previewTitle}>题干预览 · 长公式可左右滑动</Text>
+                  <MathRichText text={draft} fontSize={16} />
+                  <ActionButton label={editing ? '收起编辑' : '编辑题干 / 公式源码'}
+                    onPress={() => setEditing(v => !v)} />
+                </View>
+              )}
+              {(editing || !draft.trim()) && (
+                <TextInput
+                  accessibilityLabel="题干文本"
+                  multiline
+                  value={draft}
+                  editable={!busy}
+                  onChangeText={setDraft}
+                  placeholder="粘贴数学题目，或拍照、选图识别"
+                  placeholderTextColor="#667875"
+                  textAlignVertical="top"
+                  style={styles.input}
+                />
               )}
 
               <View style={styles.sampleSection}>
@@ -317,9 +338,12 @@ export function QuestionEditor({
                     const active = draft.trim() === sample.problemText;
                     return (
                       <Pressable
+                        disabled={!!busy}
                         key={sample.id}
                         accessibilityRole="button"
                         onPress={() => {
+                          setLastCropped(null);
+                          setEditing(false);
                           setDraft(sample.problemText);
                           setPhotoUri(null);
                         }}
@@ -342,46 +366,6 @@ export function QuestionEditor({
                   })}
                 </View>
               </View>
-              <TextInput
-                accessibilityLabel="题干文本"
-                multiline
-                value={draft}
-                onChangeText={setDraft}
-                placeholder="在这里粘贴数学题目、拍照识别，或点击上方示例快速填入"
-                placeholderTextColor="#667875"
-                textAlignVertical="top"
-                style={styles.input}
-              />
-              {previewBlocks.length > 0 && (
-                <View style={styles.previewBox}>
-                  <Text style={styles.previewTitle}>
-                    题干排版预览（核对公式无误后点「完成」）
-                  </Text>
-                  <View style={styles.blockWrap}>
-                    {previewBlocks.map((b, idx) =>
-                      b.type === 'text' ? (
-                        <Text key={idx} style={styles.previewText}>
-                          {b.content}
-                        </Text>
-                      ) : (
-                        <View
-                          key={idx}
-                          style={[
-                            styles.formulaChip,
-                            b.type === 'display_formula' && styles.displayFormulaChip,
-                          ]}
-                        >
-                          <MathFormulaView
-                            latex={b.content}
-                            fontSize={b.type === 'display_formula' ? 16 : 14.5}
-                            display={b.type === 'display_formula'}
-                          />
-                        </View>
-                      ),
-                    )}
-                  </View>
-                </View>
-              )}
               {cacheOverview?.cached && (
                 <View style={styles.cacheBox}>
                   <Text style={styles.cacheTitle}>
@@ -395,7 +379,7 @@ export function QuestionEditor({
                   {cacheOverview.stepGoals.slice(0, 3).map((goal, idx) => (
                     <MathRichText
                       key={idx}
-                      text={`· 步骤 ${idx + 1}：${latexToReadableMath(goal)}`}
+                      text={`· 步骤 ${idx + 1}：${goal}`}
                       fontSize={12.5}
                       color="#31584c"
                     />
@@ -407,6 +391,8 @@ export function QuestionEditor({
                   label="清空"
                   disabled={busy !== null}
                   onPress={() => {
+                    setLastCropped(null);
+                    setMessage(null);
                     setDraft('');
                     setPhotoUri(null);
                   }}
@@ -553,21 +539,6 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   previewTitle: { fontSize: 12, fontWeight: '700', color: '#2b5245' },
-  blockWrap: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 4 },
-  previewText: { fontSize: 13, color: '#23352f', lineHeight: 19 },
-  formulaChip: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 6,
-    backgroundColor: '#e8f1ec',
-    borderWidth: 1,
-    borderColor: '#bdd2c8',
-  },
-  displayFormulaChip: {
-    width: '100%',
-    alignItems: 'center',
-    paddingVertical: 8,
-  },
   cacheBox: {
     padding: 9,
     borderRadius: 6,

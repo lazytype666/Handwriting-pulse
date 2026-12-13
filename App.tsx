@@ -1,6 +1,7 @@
 import { Component, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, Pressable, ScrollView, StatusBar, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
+import { useNotebook } from './src/drafts/useNotebook';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
@@ -208,7 +209,33 @@ function Workspace() {
     engineRef.current.suggestIntervention(event);
   }, []);
 
-  const blocked = Boolean(view || result || confirmingClear || saving);
+  const [removing, setRemoving] = useState(false);
+  const notebook = useNotebook(async () => {
+    if (!canvas.current) throw Error('画布尚未就绪');
+    const snapshot = await canvas.current.snapshot(true);
+    return { ...snapshot, events: sessionEvents.current, question, image: questionImageUri };
+  }, async page => {
+    if (!canvas.current) throw Error('画布尚未就绪');
+    ++prewarmVersion.current;
+    dismissOnWriteStart();
+    await canvas.current.restore(page);
+    const engine = engineRef.current;
+    await engine.restorePaper(page.strokes, page.question);
+    sessionEvents.current = page.events;
+    setEvents(page.events);
+    setQuestion(page.question);
+    setQuestionImageUri(page.image);
+    setShowFloatingProblem(Boolean(page.question || page.image));
+    setPrewarmState(page.question && engine.hasCachedProblem(page.question) ? 'ready' : 'idle');
+    setCognitiveTick(null);
+    setDiagnostics({rate:0,delta:null,pauseMs:0,rewritten:false,speedRatio:null,cooldownMs:0,lastStall:null});
+    syncAnnotationCounter();
+  });
+  const blocked = Boolean(view || result || confirmingClear || saving || notebook.busy || removing);
+  const markDraft = notebook.changed;
+  useEffect(() => {
+    if (!notebook.busy) markDraft();
+  }, [events, question, questionImageUri, markDraft]);
   useEffect(() => {
     const pause = () => {
       engineRef.current.pauseInterventions();
@@ -468,12 +495,21 @@ function Workspace() {
           scribbleEraseEnabled={scribbleEraseEnabled}
           thresholds={thresholds}
           onStall={onStall}
+          penOnly={notebook.penOnly}
+          onNavigate={(scale) => {
+            markDraft();
+            engineRef.current.pauseInterventions();
+            showTransientToast('画布 ' + Math.round(scale * 100) + '% · 点「复位」回到原处');
+          }}
           onDiagnostics={onDiagnostics}
           onStrokeStart={onStrokeStart}
           onStrokeComplete={onStrokeComplete}
           onStrokeUndo={onStrokeUndo}
           onScribbleErase={onScribbleErase}
-          onHistory={setHistory}
+          onHistory={next => {
+            setHistory(next);
+            markDraft();
+          }}
         />
         <DiagnosticsPanel
           data={diagnostics}
@@ -521,10 +557,35 @@ function Workspace() {
           </View>
         )}
       </View>
+      <View style={styles.notebook}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pageRow}>
+          <ActionButton label="‹" accessibilityLabel="上一页" disabled={blocked || notebook.index === 0}
+            onPress={() => void notebook.turn(notebook.index - 1)} />
+          <Text style={styles.pageLabel}>第 {notebook.index + 1} / {notebook.count} 页</Text>
+          <ActionButton label="›" accessibilityLabel="下一页" disabled={blocked || notebook.index + 1 >= notebook.count}
+            onPress={() => void notebook.turn(notebook.index + 1)} />
+          {(question || questionImageUri) ? <ActionButton label="续写本题" disabled={blocked}
+            onPress={() => void notebook.turn('continue')} /> : null}
+          <ActionButton label="＋ 新页" disabled={blocked} onPress={() => void notebook.turn('add')} />
+          <ActionButton label="仅手写笔" selected={notebook.penOnly} disabled={blocked}
+            onPress={() => {
+              notebook.togglePen();
+              showTransientToast(notebook.penOnly ? '已允许手指书写' : '仅主动笔可书写 · 双指仍可缩放');
+            }} />
+          <ActionButton label={notebook.status} accessibilityLabel="保存本机草稿" disabled={blocked}
+            onPress={notebook.flush} />
+          {notebook.count > 1 && <ActionButton label="删除本页" disabled={blocked} onPress={() => setRemoving(true)} />}
+        </ScrollView>
+      </View>
       <View style={styles.toolbar}>
         <View style={styles.tools}>
           <ActionButton label="笔" selected={tool === 'pen'} onPress={() => setTool('pen')} />
           <ActionButton label="橡皮" selected={tool === 'eraser'} onPress={() => setTool('eraser')} />
+          <ActionButton label="复位" accessibilityLabel="双指缩放拖动，点按恢复原始视图" onPress={() => {
+            canvas.current?.resetView();
+            markDraft();
+            showTransientToast('已恢复 100% · 双指可缩放和拖动');
+          }} />
 
           {/* 画笔 / 橡皮粗细调节器 */}
           <View style={styles.strokeGroup}>
@@ -641,8 +702,8 @@ function Workspace() {
           />
         </View>
         <ActionButton
-          label={saving ? '正在导出…' : '导出'}
-          accessibilityLabel="导出笔迹"
+          label={saving ? '正在导出…' : '导出本页'}
+          accessibilityLabel="导出当前页笔迹"
           primary
           disabled={saving}
           onPress={exportInk}
@@ -710,6 +771,18 @@ function Workspace() {
           }}
         />
       )}
+      {notebook.busy && (
+        <View style={styles.loading}>
+          <Text style={styles.pageLabel}>{notebook.failed ? '草稿读取失败，原文件已保留' : '正在打开草稿…'}</Text>
+          {notebook.failed && <ActionButton label="重新读取" onPress={notebook.retry} />}
+        </View>
+      )}
+      {removing && (
+        <ConfirmDialog title={'删除第 ' + (notebook.index + 1) + ' 页？'}
+          message="本页的题干、笔迹和提示记录会一起移除，其他页不受影响。"
+          confirmLabel="删除本页" destructive onCancel={() => setRemoving(false)}
+          onConfirm={() => {setRemoving(false); void notebook.turn('remove');}} />
+      )}
       {confirmingClear && (
         <ConfirmDialog
           title="清空画布？"
@@ -744,6 +817,10 @@ function Workspace() {
 }
 
 const styles = StyleSheet.create({
+  notebook: { backgroundColor: '#f3f7f5', borderTopWidth: StyleSheet.hairlineWidth, borderColor: '#ccd8d2' },
+  pageRow: { alignItems: 'center', paddingHorizontal: 6, gap: 3 },
+  pageLabel: { fontSize: 14, fontWeight: '600', color: '#23463d' },
+  loading: { ...StyleSheet.absoluteFill, zIndex: 100, alignItems: 'center', justifyContent: 'center', backgroundColor: '#f5faf8' },
   sheet: { flex: 1, backgroundColor: '#fff' },
   topbar: {
     flexDirection: 'row',

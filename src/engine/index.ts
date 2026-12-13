@@ -329,6 +329,8 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
 
   public resetSessionTracking(): void {
     this.pauseInterventions();
+    this.latestSelection = null;
+    this.lastSpeedRatio = 1;
     this.syntaxVersion++;
     this.lastCognitiveStallAt = -Infinity;
     this.activeStrokes = [];
@@ -536,6 +538,17 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
       hasSealedAnswer: Boolean(entry.sealedFinalAnswer),
       stepGoals: entry.steps.map(s => s.goalDescription).filter(Boolean).slice(0, 5),
     };
+  }
+
+  public async restorePaper(strokes: Stroke[], question: string): Promise<void> {
+    const version = ++this.problemVersion;
+    this.resetSessionTracking();
+    const local = await this.problemIngestor.ingestFromText(question);
+    if (version !== this.problemVersion) return;
+    this.problemId = local.problemId;
+    this.problemText = local.problemText;
+    this.activeStrokes = strokes.slice();
+    if (strokes.length) await this.recomputeSyntaxAlignment(false);
   }
 
   public async updateProblemText(problemText: string): Promise<boolean> {
@@ -764,7 +777,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     this.cognition.applyNeuralCognitiveOutput(neuralOut, eventTime);
   }
 
-  private async recomputeSyntaxAlignment(): Promise<boolean> {
+  private async recomputeSyntaxAlignment(record = true): Promise<boolean> {
     const now = Date.now();
     const entry = this.solutionCache.getEntry(this.problemText);
     const version = ++this.syntaxVersion;
@@ -784,6 +797,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
       now,
     );
 
+    if (!record) return true;
     if (encoded.matchedStepIndex >= 0) {
       this.telemetryAggregator.recordStepAdvance(encoded.matchedStepIndex, encoded.stepProgress, now);
     }

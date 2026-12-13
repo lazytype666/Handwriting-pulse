@@ -2,7 +2,6 @@ import { memo } from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { HINT_STYLE_LABELS } from '../engine';
 import type { useHints } from '../hints';
-import { latexToReadableMath, parseMathSegments } from '../utils/mathFormat';
 import { ActionButton } from './Controls';
 import { STALL_LABEL } from './HistoryView';
 import { MathRichText } from './MathFormulaText';
@@ -45,11 +44,7 @@ export const HintCard = memo(function HintCard({
         {current.reason && <Text style={styles.source}>提示原因 · {current.reason}</Text>}
         <View accessibilityLiveRegion="polite">
           <MathRichText
-            text={
-              parseMathSegments(current.text).some((s) => s.type !== 'text')
-                ? current.text
-                : latexToReadableMath(current.text)
-            }
+            text={current.text}
             fontSize={15.5}
             color="#22392b"
             textStyle={styles.text}

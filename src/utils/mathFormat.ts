@@ -8,8 +8,9 @@
 
 export type MathNode =
   | { kind: 'text'; value: string }
+  | { kind: 'stack'; body: MathNode[]; above?: MathNode[]; below?: MathNode[] }
   | { kind: 'frac'; num: MathNode[]; den: MathNode[] }
-  | { kind: 'sqrt'; body: MathNode[] }
+  | { kind: 'sqrt'; body: MathNode[]; degree?: MathNode[] }
   | { kind: 'sup'; base: MathNode[]; sup: MathNode[] }
   | { kind: 'sub'; base: MathNode[]; sub: MathNode[] }
   | { kind: 'subsup'; base: MathNode[]; sub: MathNode[]; sup: MathNode[] }
@@ -221,6 +222,11 @@ const LATEX_SYMBOL_MAP: Record<string, string> = {
   lg: 'lg',
   cov: 'Cov',
   var: 'Var',
+  lVert: '‖', rVert: '‖', Vert: '‖', vert: '|', lvert: '|', rvert: '|',
+  lfloor: '⌊', rfloor: '⌋', lceil: '⌈', rceil: '⌉', otimes: '⊗', oplus: '⊕',
+  bigcup: '⋃', bigcap: '⋂', coprod: '∐', mapsto: '↦', Longrightarrow: '⟹',
+  Leftrightarrow: '⇔', prime: '′', hbar: 'ℏ', ell: 'ℓ', circ: '∘', aleph: 'ℵ',
+  subsetneq: '⊊', supset: '⊃', supseteq: '⊇', nsubseteq: '⊈', neg: '¬', land: '∧', lor: '∨',
 };
 
 const BLACKBOARD_MAP: Record<string, string> = {
@@ -272,6 +278,9 @@ function readBracedGroup(src: string, idx: number): { content: string; nextIdx: 
 
 function normalizeLatexCommands(input: string): string {
   return input
+    .replace(/\\(?:limits|nolimits)(?![A-Za-z])/g, '')
+    .replace(/\\(?:left|right)(?=\\)/g, '')
+    .replace(/\\(?:bigl|bigr|Bigl|Bigr)\b/g, '')
     .replace(/\\(?:displaystyle|textstyle|scriptstyle|mathrm|mathbf|mathit|text|boldsymbol)\s*/g, '')
     .replace(/\\(?:left|right|big|Big|bigg|Bigg)\s*([|()\[\]{}.])/g, (_, d: string) =>
       d === '.' ? '' : d,
@@ -288,11 +297,43 @@ const MATRIX_DELIMS: Record<string, [string, string]> = {
   vmatrix: ['|', '|'],
   Vmatrix: ['‖', '‖'],
   cases: ['{', ''],
-  aligned: ['', ''],
+  aligned: ['', ''], align: ['', ''], 'align*': ['', ''], gathered: ['', ''], gather: ['', ''],
+  'gather*': ['', ''], split: ['', ''], array: ['', ''], smallmatrix: ['', ''], dcases: ['{',''],
 };
+
+// Split only at the outer alignment level so nested matrices retain their own rows.
+function tableBody(src:string, start:number, env:string) {
+  const token = /\\begin\{([^}]+)\}|\\end\{([^}]+)\}|\\\\(?:\s*\[[^\]]*\])?|\\&|[&\n]/g;
+  token.lastIndex = start;
+  const rows:MathNode[][][] = [];
+  let row:MathNode[][] = [];
+  let cell=start, depth=0;
+  let match:RegExpExecArray|null;
+  while ((match=token.exec(src))) {
+    if (match[1]) { depth++; continue; }
+    if (match[2] && depth>0) { depth--; continue; }
+    if (depth || match[0]==='\\&') continue;
+    if (match[2] && match[2]!==env) continue;
+    if (match[0]==='\n' && (env==='aligned'||env.startsWith('align')||src.slice(cell,match.index).trim()==='')) continue;
+    const raw=src.slice(cell,match.index).trim();
+    if(raw || row.length || match[0]==='&') row.push(parseFormulaNodes(raw));
+    cell=token.lastIndex;
+    if(match[0]==='&') continue;
+    if(row.length) rows.push(row);
+    row=[];
+    if(match[2]) return {rows,end:cell};
+  }
+  return null;
+}
 
 /** 将纯公式串解析为轻量化结构 AST，供 UI 分式/上下限/根号/矩阵可视化渲染 */
 export function parseFormulaNodes(rawLatex: string): MathNode[] {
+  // Malformed OCR should never cause unbounded recursive layout.
+  let nesting=0;
+  for (const char of rawLatex) {
+    if (char==='{' && ++nesting>32) return [{kind:'text',value:rawLatex}];
+    if (char==='}') nesting=Math.max(0,nesting-1);
+  }
   const src = normalizeLatexCommands(rawLatex);
   const nodes: MathNode[] = [];
   let i = 0;
@@ -315,17 +356,13 @@ export function parseFormulaNodes(rawLatex: string): MathNode[] {
       const envEnd = src.indexOf('}', i + 7);
       if (envEnd > i + 7) {
         const envName = src.slice(i + 7, envEnd).trim();
-        const endTag = `\\end{${envName}}`;
-        const closeIdx = src.indexOf(endTag, envEnd + 1);
-        if (closeIdx > envEnd) {
-          const inner = src.slice(envEnd + 1, closeIdx).trim();
-          const rowStrs = inner.split(/\\\\|\n/).map(r => r.trim()).filter(Boolean);
-          const rows = rowStrs.map(row =>
-            row.split('&').map(cell => parseFormulaNodes(cell.trim())),
-          );
-          const [left, right] = MATRIX_DELIMS[envName] ?? ['[', ']'];
-          nodes.push({ kind: 'matrix', left, right, rows });
-          i = closeIdx + endTag.length;
+        let start = envEnd+1;
+        if(envName==='array') start=readBracedGroup(src,start)?.nextIdx ?? start;
+        const table=tableBody(src,start,envName);
+        if(table) {
+          const [left,right]=MATRIX_DELIMS[envName] ?? ['', ''];
+          nodes.push({kind:'matrix',left,right,rows:table.rows});
+          i=table.end;
           continue;
         }
       }
@@ -391,32 +428,48 @@ export function parseFormulaNodes(rawLatex: string): MathNode[] {
         }
 
         if (cmd === 'sqrt') {
+          let degree: MathNode[] | undefined;
           let idxSkip = i;
           while (idxSkip < src.length && /\s/.test(src[idxSkip])) idxSkip += 1;
           if (src[idxSkip] === '[') {
             const closeBracket = src.indexOf(']', idxSkip);
-            if (closeBracket > idxSkip) idxSkip = closeBracket + 1;
+            if (closeBracket > idxSkip) {
+              degree = parseFormulaNodes(src.slice(idxSkip + 1, closeBracket));
+              idxSkip = closeBracket + 1;
+            }
           }
           const body = readBracedGroup(src, idxSkip);
           if (body) {
-            nodes.push({ kind: 'sqrt', body: parseFormulaNodes(body.content) });
+            nodes.push({ kind: 'sqrt', degree, body: parseFormulaNodes(body.content) });
             i = body.nextIdx;
             continue;
           }
         }
 
-        if (cmd === 'bar' || cmd === 'vec' || cmd === 'hat' || cmd === 'overline') {
-          const g = readBracedGroup(src, i);
+        if (['overset','underset','stackrel'].includes(cmd)) {
+          const mark = readBracedGroup(src,i);
+          const body = mark && readBracedGroup(src,mark.nextIdx);
+          if (mark && body) {
+            const label=parseFormulaNodes(mark.content);
+            nodes.push({kind:'stack',body:parseFormulaNodes(body.content),
+              ...(cmd==='underset'?{below:label}:{above:label})});
+            i=body.nextIdx;
+            continue;
+          }
+        }
+        if (['bar','vec','hat','overline','overrightarrow','widehat','tilde','dot','ddot','widetilde','overbrace','underbrace'].includes(cmd)) {
+          const g=readBracedGroup(src,i);
           if (g) {
-            const accent = cmd === 'vec' ? '⃗' : cmd === 'hat' ? '^' : '̄';
-            const inner = latexToReadableMath(g.content);
-            pushText(inner.length === 1 ? inner + accent : `${cmd}(${inner})`);
-            i = g.nextIdx;
+            const accents:Record<string,string>={bar:'―',overline:'―',vec:'→',overrightarrow:'→',hat:'∧',widehat:'∧',
+              dot:'•',ddot:'••',tilde:'~',widetilde:'~',overbrace:'⏞',underbrace:'⏟'};
+            const mark:MathNode[]=[{kind:'text',value:accents[cmd]}];
+            nodes.push({kind:'stack',body:parseFormulaNodes(g.content),...(cmd==='underbrace'?{below:mark}:{above:mark})});
+            i=g.nextIdx;
             continue;
           }
         }
 
-        if (cmd === 'int' || cmd === 'iint' || cmd === 'oint' || cmd === 'sum' || cmd === 'prod' || cmd === 'lim') {
+        if (['iiint','bigcup','bigcap','coprod'].includes(cmd) || cmd === 'int' || cmd === 'iint' || cmd === 'oint' || cmd === 'sum' || cmd === 'prod' || cmd === 'lim') {
           const opSym = LATEX_SYMBOL_MAP[cmd] ?? cmd;
           let subNodes: MathNode[] | undefined;
           let supNodes: MathNode[] | undefined;
@@ -505,6 +558,10 @@ function nodesToReadableString(nodes: MathNode[]): string {
   return nodes
     .map((n) => {
       if (n.kind === 'text') return n.value;
+      if (n.kind === 'stack') {
+        return (n.above ? nodesToReadableString(n.above) : '') + '(' + nodesToReadableString(n.body) + ')' +
+          (n.below ? '_(' + nodesToReadableString(n.below) + ')' : '');
+      }
       if (n.kind === 'frac') {
         const num = nodesToReadableString(n.num).trim();
         const den = nodesToReadableString(n.den).trim();
@@ -513,7 +570,8 @@ function nodesToReadableString(nodes: MathNode[]): string {
         return `${simpleNum}/${simpleDen}`;
       }
       if (n.kind === 'sqrt') {
-        return `√(${nodesToReadableString(n.body).trim()})`;
+        const index = n.degree ? nodesToReadableString(n.degree) : '';
+        return `${index ? toScript(index, SUP_MAP) || `[${index}]` : ''}√(${nodesToReadableString(n.body).trim()})`;
       }
       if (n.kind === 'sup') {
         const base = nodesToReadableString(n.base);

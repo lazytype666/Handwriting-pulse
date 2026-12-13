@@ -7,6 +7,7 @@ interface Position { x: number; y: number }
 interface LengthSample { time: number; total: number }
 
 export function createFeatures() {
+  'worklet';
   return {
     firstPenAt: -1, lastTouch: -1, lastX: 0, lastY: 0, penRunStart: -1,
     pauseEndedAt: -1, pauseDuration: 0, eraseAt: -1,
