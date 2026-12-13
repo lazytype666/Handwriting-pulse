@@ -35,7 +35,7 @@ export function HistoryView({ events, policySnapshot, annotationCounts, onClose 
     [events],
   );
   const stateCount = useMemo(
-    () => events.filter(e => e.type === 'cognitive_stall').length,
+    () => events.filter(e => e.type === 'cognitive_stall' && e.origin !== 'manual').length,
     [events],
   );
 
@@ -53,9 +53,10 @@ export function HistoryView({ events, policySnapshot, annotationCounts, onClose 
             ListHeaderComponent={
               <View style={styles.headerBlock}>
                 <View style={styles.counts}>
+                  <Text style={styles.metric}>主动求助 {events.filter(e => e.origin === 'manual').length} 次</Text>
                   <Text style={styles.metric}>停顿涂改 {pauseCount} 次</Text>
                   <Text style={styles.metric}>速度骤降 {speedCount} 次</Text>
-                  {stateCount > 0 && <Text style={styles.metric}>状态机阻滞 {stateCount} 次</Text>}
+                  {stateCount > 0 && <Text style={styles.metric}>综合判断 {stateCount} 次</Text>}
                 </View>
                 {policySnapshot && (
                   <View style={styles.policyBox}>
@@ -93,7 +94,7 @@ export function HistoryView({ events, policySnapshot, annotationCounts, onClose 
             ListEmptyComponent={<Text style={styles.empty}>本次书写还没有触发卡壳提示。</Text>}
             renderItem={({ item }) => (
               <View style={styles.row}>
-                <Text style={styles.name}>{STALL_LABEL[item.type]}</Text>
+                <Text style={styles.name}>{item.reason ?? STALL_LABEL[item.type]}</Text>
                 <Text style={styles.time}>
                   {new Date(item.startedAt).toLocaleTimeString('zh-CN', { hour12: false })}
                 </Text>

@@ -326,7 +326,7 @@ export class CognitiveStateEngine {
     }
 
     // 1. 内环更新：检测到一次自然停顿结束（由 >=700ms 突然回落到新触点 <350ms）时更新个人停顿分布
-    if (this.prevPauseMs >= 700 && this.prevPauseMs < 25000 && diag.pauseMs < 350) {
+    if (this.prevPauseMs >= 700 && this.prevPauseMs < 20000 && diag.pauseMs < 350) {
       const logDur = Math.log(Math.max(this.prevPauseMs, 150));
       const alpha = this.fingerprint.sampleCount < 10 ? 0.25 : 0.08;
       const diff = logDur - this.fingerprint.pauseLogMean;

@@ -17,6 +17,8 @@ import {
 export type { HintLevel } from './safety';
 
 export interface HintRequest {
+  recentInk?: string;
+  reason?: string;
   question: string;
   type: StallType;
   level: HintLevel;
@@ -75,6 +77,8 @@ export async function getHint(request: HintRequest, signal?: AbortSignal): Promi
     const payload: Record<string, unknown> = {
       题干: question,
       卡壳表现: triggerText,
+      ...(request.reason ? { 近期笔迹与求助原因: request.reason } : {}),
+      ...(request.recentInk ? { 近期局部书写摘要: request.recentInk } : {}),
       已书写笔画数: request.strokeCount ?? 0,
       ...(request.recognizedLatex
         ? { 学生当前手写识别算式: request.recognizedLatex }

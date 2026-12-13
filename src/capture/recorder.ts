@@ -18,6 +18,7 @@ interface SampleReadings {
 }
 
 export interface Diagnostics extends SampleReadings {
+  writing?: boolean;
   pauseMs: number;
   rewritten: boolean;
   speedRatio: number | null;
@@ -27,6 +28,7 @@ export interface Diagnostics extends SampleReadings {
 
 export interface Recorder {
   strokes: Stroke[];
+  nextId: number;
   writer: number | null;
   epochOffset: number | null;
   lastTimestamp: number;
@@ -36,7 +38,7 @@ export interface Recorder {
 
 export function createRecorder(): Recorder {
   return {
-    strokes: [], writer: null, epochOffset: null, lastTimestamp: 0,
+    strokes: [], nextId: 1, writer: null, epochOffset: null, lastTimestamp: 0,
     recent: [], delta: null,
   };
 }
@@ -46,7 +48,7 @@ export function createRecorder(): Recorder {
 export function beginStroke(state: Recorder, pointerId: number, tool: InkTool = 'pen'): void {
   'worklet';
   state.writer = pointerId;
-  const stroke: Stroke = { id: state.strokes.length + 1, points: [] };
+  const stroke: Stroke = { id: state.nextId++, points: [] };
   if (tool === 'eraser') stroke.tool = 'eraser';
   state.strokes.push(stroke);
 }

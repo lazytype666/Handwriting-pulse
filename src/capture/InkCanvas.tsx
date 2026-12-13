@@ -461,6 +461,7 @@ export const InkCanvas = memo(
                   strokes: copyStrokes(recorder.value),
                   stallEvents: detector.value.events.map((e) => ({
                     id: e.id,
+                    origin: 'candidate' as const,
                     type: e.type,
                     startedAt: e.startedAt,
                     x: e.x,
@@ -709,6 +710,7 @@ export const InkCanvas = memo(
         const nowRatio = speedRatioAt(f, now);
         scheduleOnRN(emitDiagnostics, {
           ...readDiagnostics(recorder.value, now),
+          writing: recorder.value.writer !== null,
           pauseMs: Math.round(pauseAt(f, now)),
           speedRatio: nowRatio === null ? null : Math.round(nowRatio * 100) / 100,
           rewritten: f.rewrittenAt >= 0 && now - f.rewrittenAt <= REWRITE_WINDOW_MS,

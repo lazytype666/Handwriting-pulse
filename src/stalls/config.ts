@@ -8,6 +8,9 @@ export interface StallEvent {
   x: number;
   y: number;
   durationMs: number;
+  origin?: 'candidate' | 'automatic' | 'manual';
+  reason?: string;
+  confidence?: number;
 }
 
 export interface Thresholds {
