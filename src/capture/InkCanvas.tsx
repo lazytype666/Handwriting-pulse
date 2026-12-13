@@ -2,6 +2,7 @@ import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useRef, 
 import { StyleSheet } from 'react-native';
 import {
   Canvas,
+  Group,
   PaintStyle,
   Path,
   Picture,
@@ -10,8 +11,9 @@ import {
   StrokeJoin,
   type SkPath,
 } from '@shopify/react-native-skia';
-import { GestureDetector, GestureStateManager, useManualGesture } from 'react-native-gesture-handler';
-import { useFrameCallback, useSharedValue } from 'react-native-reanimated';
+import { PointerType, GestureDetector, GestureStateManager, useManualGesture } from 'react-native-gesture-handler';
+import { type Viewport, moveViewport, pinchAnchor, toPaper } from './viewport';
+import { useDerivedValue, useFrameCallback, useSharedValue } from 'react-native-reanimated';
 import { scheduleOnRN, scheduleOnUI } from 'react-native-worklets';
 import { ERASER_WIDTH, REWRITE_WINDOW_MS, type InkTool, type StallEvent, type Thresholds } from '../stalls/config';
 import { cooldownLeft, createDetector, detect } from '../stalls/detection';
@@ -31,8 +33,11 @@ export interface CanvasHistory {
   canRedo: boolean;
 }
 
+export type Paper = { strokes: Stroke[]; stallEvents: StallEvent[]; viewport: Viewport };
 export interface InkCanvasHandle {
-  snapshot(): Promise<{ strokes: Stroke[]; stallEvents: StallEvent[] }>;
+  restore(page: Paper): Promise<void>;
+  resetView(): void;
+  snapshot(completedOnly?: boolean): Promise<Paper>;
   undo(): Promise<void>;
   redo(): Promise<void>;
   clear(): Promise<void>;
@@ -55,10 +60,12 @@ type HistoryOp =
 
 interface InkCanvasProps {
   tool: InkTool;
+  penOnly?: boolean;
   penWidth?: number;
   eraserWidth?: number;
   scribbleEraseEnabled?: boolean;
   thresholds: Thresholds;
+  onNavigate?: (scale: number) => void;
   onStall: (event: StallEvent) => void;
   onDiagnostics: (diagnostics: Diagnostics) => void;
   onStrokeStart?: (tool: InkTool) => void;
@@ -104,7 +111,7 @@ function cloneStrokeWorklet(s: Stroke): Stroke {
     const pt = s.points[i];
     pts.push({ x: pt.x, y: pt.y, t: pt.t });
   }
-  return s.tool ? { id: s.id, tool: s.tool, points: pts } : { id: s.id, points: pts };
+  return { id: s.id, width: s.width, ...(s.tool ? { tool: s.tool } : {}), points: pts };
 }
 
 /**
@@ -204,12 +211,14 @@ export const InkCanvas = memo(
   forwardRef<InkCanvasHandle, InkCanvasProps>(function InkCanvas(
     {
       tool,
+      penOnly = false,
       penWidth = DEFAULT_PEN_WIDTH,
       eraserWidth = ERASER_WIDTH,
       scribbleEraseEnabled = true,
       thresholds,
       onDiagnostics,
       onStall,
+      onNavigate,
       onStrokeStart,
       onStrokeComplete,
       onStrokeUndo,
@@ -218,6 +227,15 @@ export const InkCanvas = memo(
     },
     ref,
   ) {
+    const view = useSharedValue({ x: 0, y: 0, scale: 1 });
+    const transform = useDerivedValue(() => [
+      { translateX: view.value.x }, { translateY: view.value.y }, { scale: view.value.scale },
+    ]);
+    const anchor = useSharedValue<ReturnType<typeof pinchAnchor> | null>(null);
+    const stylus = useSharedValue<number | null>(null);
+    const lastPen = useSharedValue(-Infinity);
+    const navigating = useSharedValue(false);
+    const pending = useSharedValue<{ id: number; x: number; y: number; time: number } | null>(null);
     const recorder = useSharedValue(createRecorder());
     const features = useSharedValue(createFeatures());
     const detector = useSharedValue(createDetector());
@@ -249,6 +267,7 @@ export const InkCanvas = memo(
     const callbacksRef = useRef({
       onDiagnostics,
       onStall,
+      onNavigate,
       onStrokeStart,
       onStrokeComplete,
       onStrokeUndo,
@@ -258,6 +277,7 @@ export const InkCanvas = memo(
     callbacksRef.current = {
       onDiagnostics,
       onStall,
+      onNavigate,
       onStrokeStart,
       onStrokeComplete,
       onStrokeUndo,
@@ -265,6 +285,7 @@ export const InkCanvas = memo(
       onHistory,
     };
 
+    const emitNavigation = useCallback((scale: number) => callbacksRef.current.onNavigate?.(scale), []);
     const emitDiagnostics = useCallback((diag: Diagnostics) => {
       callbacksRef.current.onDiagnostics(diag);
     }, []);
@@ -322,6 +343,7 @@ export const InkCanvas = memo(
       'worklet';
       if (recorder.value.writer === null) return;
       recorder.value.writer = null;
+      redoStack.value = [];
       const builtPath = geometry.builder.build();
       const curLocalPts = activeLocalPts.value;
       activeLocalPts.value = [];
@@ -452,13 +474,73 @@ export const InkCanvas = memo(
     useImperativeHandle(
       ref,
       () => ({
-        snapshot: () =>
-          new Promise<{ strokes: Stroke[]; stallEvents: StallEvent[] }>((resolve, reject) => {
+        restore: (page: Paper) => new Promise<void>((resolve, reject) => {
+          scheduleOnUI(() => {
+            'worklet';
+            try {
+              const next = createRecorder();
+              const saved: SavedPathItem[] = [];
+              const history: HistoryOp[] = [];
+              for (const source of page.strokes) {
+                const stroke = cloneStrokeWorklet(source);
+                const first = stroke.points[0];
+                if (!first) continue;
+                geometry.builder.reset();
+                geometry.builder.moveTo(first.x, first.y);
+                let minX = first.x, maxX = first.x, minY = first.y, maxY = first.y;
+                for (const p of stroke.points) {
+                  geometry.builder.lineTo(p.x, p.y);
+                  minX = Math.min(minX,p.x); maxX = Math.max(maxX,p.x);
+                  minY = Math.min(minY,p.y); maxY = Math.max(maxY,p.y);
+                  next.lastTimestamp = Math.max(next.lastTimestamp,p.t);
+                }
+                const item: SavedPathItem = {
+                  path: geometry.builder.build(), strokeId: stroke.id, tool: stroke.tool ?? 'pen',
+                  width: stroke.width ?? (stroke.tool ? ERASER_WIDTH : DEFAULT_PEN_WIDTH),
+                  minX, maxX, minY, maxY,
+                };
+                saved.push(item);
+                history.push({kind:'draw',item,stroke});
+                next.strokes.push(stroke);
+                next.nextId = Math.max(next.nextId, stroke.id + 1);
+              }
+              geometry.builder.reset();
+              paths.value = saved;
+              recorder.value = next;
+              features.value = createFeatures();
+              const fresh = createDetector();
+              fresh.events = page.stallEvents.slice();
+              detector.value = fresh;
+              undoStack.value = history;
+              redoStack.value = [];
+              view.value = {...page.viewport};
+              pending.value = null;
+              stylus.value = null;
+              navigating.value = false;
+              anchor.value = null;
+              activeLocalPts.value = [];
+              dirty.value = false;
+              livePen.value = geometry.empty;
+              liveEraser.value = geometry.empty;
+              refreshPicture();
+              reportHistory();
+              scheduleOnRN(resolve);
+            } catch {
+              scheduleOnRN(reject, '无法恢复画布');
+            }
+          });
+        }),
+        resetView: () => { view.value = { x: 0, y: 0, scale: 1 }; },
+        snapshot: (completedOnly = false) =>
+          new Promise<Paper>((resolve, reject) => {
             try {
               scheduleOnUI(() => {
                 'worklet';
+                const strokes = copyStrokes(recorder.value);
+                if (completedOnly && recorder.value.writer !== null) strokes.pop();
                 scheduleOnRN(resolve, {
-                  strokes: copyStrokes(recorder.value),
+                  viewport: {...view.value},
+                  strokes,
                   stallEvents: detector.value.events.map((e) => ({
                     id: e.id,
                     origin: 'candidate' as const,
@@ -580,6 +662,8 @@ export const InkCanvas = memo(
         clear: () => {
           scheduleOnUI(() => {
             'worklet';
+            view.value = { x: 0, y: 0, scale: 1 };
+            pending.value = null;
             recorder.value = createRecorder();
             features.value = createFeatures();
             paths.value = [];
@@ -614,18 +698,17 @@ export const InkCanvas = memo(
 
     const sample = (
       down: boolean,
-      x: number,
-      y: number,
-      absoluteX: number,
-      absoluteY: number,
+      screenX: number,
+      screenY: number,
       now: number,
     ) => {
       'worklet';
+      const { x, y } = toPaper(view.value, { x: screenX, y: screenY });
       const state = recorder.value;
       const f = features.value;
       const currentTool = activeTool.value;
       const moved = !down && (f.lastX !== x || f.lastY !== y);
-      appendPoint(state, absoluteX, absoluteY, now);
+      appendPoint(state, x, y, now);
       activeLocalPts.value.push({ x, y });
       const rewrite = observeTouch(f, currentTool, down, x, y, now, limits.value);
       const event = detect(
@@ -635,8 +718,8 @@ export const InkCanvas = memo(
         currentTool === 'pen' && moved,
         now,
         state.lastTimestamp,
-        absoluteX,
-        absoluteY,
+        x,
+        y,
         limits.value,
       );
       if (event) scheduleOnRN(emitStall, event);
@@ -645,52 +728,125 @@ export const InkCanvas = memo(
       dirty.value = true;
     };
 
+    // Wait for movement or release before committing a first finger as ink.
+    const startInk = () => {
+      'worklet';
+      const first = pending.value;
+      if (!first) return;
+      pending.value = null;
+      const t = chosen.value;
+      activeTool.value = t;
+      activeWidth.value = t === 'eraser' ? chosenEraserWidth.value : chosenPenWidth.value;
+      activeLocalPts.value = [];
+      beginStroke(recorder.value, first.id, t);
+      const strokes = recorder.value.strokes;
+      strokes[strokes.length - 1].width = activeWidth.value;
+      scheduleOnRN(emitStrokeStart, t);
+      sample(true, first.x, first.y, first.time);
+    };
+
+    const cancelInk = () => {
+      'worklet';
+      pending.value = null;
+      if (recorder.value.writer === null) return;
+      recorder.value.strokes.pop();
+      recorder.value.writer = null;
+      activeLocalPts.value = [];
+      geometry.builder.reset();
+      livePen.value = geometry.empty;
+      liveEraser.value = geometry.empty;
+      dirty.value = false;
+      features.value = createFeatures();
+    };
+
     const gesture = useManualGesture({
       shouldCancelWhenOutside: false,
       onTouchesDown: (event) => {
         'worklet';
-        const now = performance.now();
-        const touch = event.changedTouches[0];
-        if (recorder.value.writer !== null || !touch) return;
-        const t = chosen.value;
-        activeTool.value = t;
-        activeWidth.value = t === 'eraser' ? chosenEraserWidth.value : chosenPenWidth.value;
-        activeLocalPts.value = [];
-        beginStroke(recorder.value, touch.id, t);
-        redoStack.value = [];
-        reportHistory();
-        scheduleOnRN(emitStrokeStart, t);
-        sample(true, touch.x, touch.y, touch.absoluteX, touch.absoluteY, now);
+        const touches = event.allTouches;
+        if (stylus.value !== null) return;
+        const first = event.changedTouches[0];
+        if (first && event.pointerType === PointerType.STYLUS) {
+          cancelInk();
+          navigating.value = false;
+          anchor.value = null;
+          stylus.value = first.id;
+          pending.value = { id: first.id, x: first.x, y: first.y, time: performance.now() };
+          startInk();
+          GestureStateManager.activate(event.handlerTag);
+          return;
+        }
+        if (performance.now() - lastPen.value < 350) return;
+        if (touches.length >= 2) {
+          cancelInk();
+          navigating.value = true;
+          anchor.value = pinchAnchor(view.value, touches[0], touches[1]);
+        } else if (penOnly) {
+          return;
+        } else if (!navigating.value && event.changedTouches.length) {
+          const { id, x, y } = event.changedTouches[0];
+          pending.value = { id, x, y, time: performance.now() };
+        }
         GestureStateManager.activate(event.handlerTag);
       },
       onTouchesMove: (event) => {
         'worklet';
-        const now = performance.now();
+        const touches = event.allTouches;
+        if (navigating.value) {
+          if (touches.length === 2 && anchor.value) {
+            view.value = moveViewport(anchor.value, touches[0], touches[1]);
+          }
+          return;
+        }
         for (const touch of event.changedTouches) {
-          if (touch.id === recorder.value.writer)
-            sample(false, touch.x, touch.y, touch.absoluteX, touch.absoluteY, now);
+          const first = pending.value;
+          if (first && touch.id === first.id && Math.hypot(touch.x-first.x, touch.y-first.y) >= 2) startInk();
+          if (touch.id === recorder.value.writer) sample(false, touch.x, touch.y, performance.now());
         }
       },
       onTouchesUp: (event) => {
         'worklet';
-        const now = performance.now();
-        for (const touch of event.changedTouches) {
-          if (touch.id === recorder.value.writer) {
-            sample(false, touch.x, touch.y, touch.absoluteX, touch.absoluteY, now);
-            finishStroke();
+        if (stylus.value !== null) {
+          if (!event.changedTouches.some(t => t.id === stylus.value)) return;
+          stylus.value = null;
+          lastPen.value = performance.now();
+        }
+        if (navigating.value) {
+          const remaining = event.allTouches.filter(t => !event.changedTouches.some(up => up.id === t.id));
+          if (remaining.length >= 2) anchor.value = pinchAnchor(view.value, remaining[0], remaining[1]);
+          if (remaining.length) return;
+          // Navigation is neither a pause in derivation nor a rewrite.
+          features.value = createFeatures();
+          recorder.value.recent = [];
+          detector.value.slowSince = -1;
+          detector.value.slowTriggered = false;
+          scheduleOnRN(emitNavigation, view.value.scale);
+        } else {
+          for (const touch of event.changedTouches) {
+            if (pending.value?.id === touch.id) startInk();
+            if (touch.id === recorder.value.writer) {
+              sample(false, touch.x, touch.y, performance.now());
+              finishStroke();
+            }
           }
         }
-        if (recorder.value.writer === null) GestureStateManager.deactivate(event.handlerTag);
+        navigating.value = false;
+        anchor.value = null;
+        GestureStateManager.deactivate(event.handlerTag);
       },
-      onTouchesCancel: (event) => {
+      onTouchesCancel: () => {
         'worklet';
-        for (const touch of event.changedTouches) {
-          if (touch.id === recorder.value.writer) finishStroke();
-        }
+        stylus.value = null;
+        cancelInk();
+        navigating.value = false;
+        anchor.value = null;
       },
       onFinalize: () => {
         'worklet';
-        finishStroke();
+        stylus.value = null;
+        cancelInk();
+        navigating.value = false;
+        anchor.value = null;
       },
     });
 
@@ -702,6 +858,7 @@ export const InkCanvas = memo(
           live.value = geometry.builder.build();
           dirty.value = false;
         }
+        if (navigating.value || pending.value) return;
         const now = performance.now();
         if (now - lastReportAt.value < REPORT_INTERVAL_MS || features.value.lastTouch < 0) return;
         lastReportAt.value = now;
@@ -735,6 +892,7 @@ export const InkCanvas = memo(
     return (
       <GestureDetector gesture={gesture}>
         <Canvas style={styles.surface}>
+          <Group transform={transform}>
           <Picture picture={finished} />
           <Path
             path={livePen}
@@ -752,6 +910,7 @@ export const InkCanvas = memo(
             strokeCap="round"
             strokeJoin="round"
           />
+          </Group>
         </Canvas>
       </GestureDetector>
     );

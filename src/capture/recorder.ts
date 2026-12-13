@@ -9,6 +9,7 @@ export interface Point {
 export interface Stroke {
   id: number;
   points: Point[];
+  width?: number;
   tool?: 'eraser';
 }
 
@@ -37,6 +38,7 @@ export interface Recorder {
 }
 
 export function createRecorder(): Recorder {
+  'worklet';
   return {
     strokes: [], nextId: 1, writer: null, epochOffset: null, lastTimestamp: 0,
     recent: [], delta: null,
@@ -82,7 +84,7 @@ export function readDiagnostics(state: Recorder, now: number): SampleReadings {
 export function copyStrokes(state: Recorder): Stroke[] {
   'worklet';
   return state.strokes.map(stroke => ({
-    id: stroke.id,
+    id: stroke.id, width: stroke.width,
     ...(stroke.tool ? { tool: stroke.tool } : {}),
     points: stroke.points.map(point => ({ x: point.x, y: point.y, t: point.t })),
   }));

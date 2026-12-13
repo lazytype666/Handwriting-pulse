@@ -5,6 +5,7 @@ import {
 import { type Features, speedRatioAt } from './features';
 
 export function createDetector() {
+  'worklet';
   return { events: [] as StallEvent[], lastAt: -1, slowSince: -1, slowTriggered: false };
 }
 

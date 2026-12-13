@@ -49,7 +49,7 @@ export function HistoryView({ events, policySnapshot, annotationCounts, onClose 
           </View>
           <FlatList
             data={latestFirst}
-            keyExtractor={event => String(event.id)}
+            keyExtractor={(event, index) => [event.id, event.startedAt, index].join(':')}
             ListHeaderComponent={
               <View style={styles.headerBlock}>
                 <View style={styles.counts}>

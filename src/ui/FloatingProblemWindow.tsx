@@ -8,7 +8,6 @@ import {
   Text,
   View,
 } from 'react-native';
-import { latexToReadableMath, parseMathSegments } from '../utils/mathFormat';
 import { MathRichText } from './MathFormulaText';
 
 type SizeTier = 'sm' | 'md' | 'lg';
@@ -78,7 +77,7 @@ export function FloatingProblemWindow({
   const hasPhoto = Boolean(imageUri);
   const hasQuestion = Boolean(question.trim());
 
-  const [tab, setTab] = useState<ViewTab>(hasPhoto ? 'photo' : 'formula');
+  const [tab, setTab] = useState<ViewTab>(hasQuestion ? 'formula' : 'photo');
   const [sizeTier, setSizeTier] = useState<SizeTier>('md');
   const [collapsed, setCollapsed] = useState(false);
   const [translucent, setTranslucent] = useState(false);
@@ -100,10 +99,10 @@ export function FloatingProblemWindow({
   const dragOriginRef = useRef({ x: 0, y: 0 });
   const hasPositionedRef = useRef(false);
 
-  // 有新照片时自动切到“原题照片”页签；若无照片则切到“精准公式”
+  // 优先校对排版结果，保留原图对照。
   useEffect(() => {
     if (imageUri) {
-      setTab('photo');
+      setTab(hasQuestion ? 'formula' : 'photo');
       setCollapsed(false);
       Image.getSize(
         imageUri,
@@ -116,7 +115,7 @@ export function FloatingProblemWindow({
       setTab('formula');
       setImageRatio(null);
     }
-  }, [imageUri]);
+  }, [imageUri, hasQuestion, question]);
 
   // 尺寸变化或横竖屏切换时保持浮窗始终在画布可视范围内
   useEffect(() => {
@@ -161,10 +160,6 @@ export function FloatingProblemWindow({
   const cycleSize = () => {
     setSizeTier((prev) => (prev === 'sm' ? 'md' : prev === 'md' ? 'lg' : 'sm'));
   };
-
-  const formulaDisplayText = parseMathSegments(question).some((s) => s.type !== 'text')
-    ? question
-    : latexToReadableMath(question);
 
   if (collapsed) {
     return (
@@ -308,7 +303,7 @@ export function FloatingProblemWindow({
         <View style={styles.formulaBody}>
           <ScrollView style={styles.formulaScroll} contentContainerStyle={styles.formulaContent}>
             <MathRichText
-              text={formulaDisplayText}
+              text={question}
               fontSize={sizeTier === 'lg' ? 16.5 : 15}
               color="#1c342b"
             />
