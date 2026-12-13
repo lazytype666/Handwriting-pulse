@@ -1,4 +1,5 @@
 const {
+  withMainActivity,
   withAndroidColors,
   withAndroidManifest,
   withAndroidStyles,
@@ -62,6 +63,18 @@ const SPLASH_LAYER_XML = `<?xml version="1.0" encoding="utf-8"?>
 `;
 
 function withPenPulseAndroid(config) {
+  config = withMainActivity(config, cfg => {
+    const activity = cfg.modResults;
+    const marker = 'class MainActivity : ReactActivity() {';
+    if (activity.contents.includes('// PenPulse: start a separate stylus')) return cfg;
+    if (!activity.contents.includes(marker) || activity.contents.includes('override fun dispatchTouchEvent')) {
+      throw new Error('检查 MainActivity 的手写笔事件入口后再生成 Android 工程');
+    }
+    const input = fs.readFileSync(path.join(__dirname, 'pen-input.kt.txt'), 'utf8');
+    activity.contents = activity.contents.replace('import android.os.Build', 'import android.view.MotionEvent\nimport android.os.Build')
+      .replace(marker, marker + '\n' + input + '\n');
+    return cfg;
+  });
   // 1. AndroidManifest: allow LAN/self-hosted HTTP backend (BYOK/Ollama), disable auto-backup of local API key
   config = withAndroidManifest(config, (cfg) => {
     const manifest = cfg.modResults.manifest;

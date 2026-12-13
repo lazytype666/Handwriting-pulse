@@ -232,6 +232,17 @@ async function replay(load, old, [name, input, end, need, actions = []]) {
   } finally {
     hints.dismissOnWriteStart();
   }
+  const light = after('src/hints/useHints').useHints('sample', {
+    getCognitiveState:()=>({matchedStepIndex:1}),
+    getSyntaxContextForHint:()=>{throw Error('automatic nudge must not build formula context')},
+  });
+  try {
+    assert(light.trigger({...request,origin:'automatic'}));
+    assert.equal(after.card.nudge,true);
+    assert.equal(after.card.stepTag,'第 2 步');
+    light.dismissOnWriteStart();
+    assert.equal(after.card,null);
+  } finally {light.dismissOnWriteStart()}
   const { InterventionGate } = after('src/stalls/intervention');
   const gate = new InterventionGate();
   const limits = after('src/stalls/config').DEFAULT_THRESHOLDS;

@@ -244,6 +244,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
   }
 
   private activeStrokes: Stroke[] = [];
+  private inkCount = 0;
   private latestSyntax: EncodedExpressionResult | null = null;
   private strokeSemCache = new Map<number, Float32Array>();
   private stepHistory: StrokeStepFeature[] = [];
@@ -334,6 +335,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     this.syntaxVersion++;
     this.lastCognitiveStallAt = -Infinity;
     this.activeStrokes = [];
+    this.inkCount = 0;
     this.latestSyntax = null;
     this.strokeSemCache.clear();
     this.stepHistory = [];
@@ -464,7 +466,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
       if (missing.length > 0) missingExpectedTokens = missing;
     }
 
-    const penStrokeCount = this.activeStrokes.filter((s) => s.tool !== 'eraser').length;
+    const penStrokeCount = this.inkCount;
 
     return {
       ...(recognized ? { recognizedLatex: recognized } : {}),
@@ -548,6 +550,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     this.problemId = local.problemId;
     this.problemText = local.problemText;
     this.activeStrokes = strokes.slice();
+    this.inkCount = strokes.filter(s=>s.tool!=='eraser').length;
     if (strokes.length) await this.recomputeSyntaxAlignment(false);
   }
 
@@ -593,6 +596,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
   public async onStrokeComplete(stroke: Stroke): Promise<void> {
     this.gate.observe(stroke);
     this.activeStrokes.push(stroke);
+    if(stroke.tool!=='eraser') this.inkCount++;
     if (stroke.tool === 'eraser') {
       this.annotationTracker.recordEraseOrUndo(stroke, 'eraser_event');
       this.telemetryAggregator.recordCorrection('erase');
@@ -605,6 +609,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     const idx = this.activeStrokes.findIndex(s => s.id === stroke.id);
     if (idx >= 0) {
       this.gate.observe(stroke, true);
+      if(this.activeStrokes[idx].tool!=='eraser') this.inkCount--;
       this.activeStrokes.splice(idx, 1);
     } else {
       return;

@@ -139,6 +139,13 @@ async function run(tool) {
   assert.equal((await canvas.snapshot()).strokes.length, 1);
   await canvas.redo();
   assert.deepEqual(await canvas.snapshot(), original);
+  canvas.scrollPaper(640);
+  const lower = await canvas.snapshot();
+  assert.equal(lower.viewport.y, original.viewport.y - 640);
+  assert.deepEqual(lower.strokes,original.strokes);
+  await canvas.restore(lower);
+  canvas.scrollPaper(-640);
+  assert.deepEqual(await canvas.snapshot(), original);
   canvas.resetView();
   assert.deepEqual(transform(), [{ translateX: 0 }, { translateY: 0 }, { scale: 1 }]);
   await canvas.clear();

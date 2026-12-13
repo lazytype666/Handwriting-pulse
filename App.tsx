@@ -134,6 +134,7 @@ function Workspace() {
   const [learnedCount, setLearnedCount] = useState<number>(0);
   const [totalAnnotations, setTotalAnnotations] = useState<number>(0);
   const [thresholds, setThresholds] = useState(DEFAULT_THRESHOLDS);
+  const [focusMode, setFocusMode] = useState(false);
   const [tool, setTool] = useState<InkTool>('pen');
   const [penWidth, setPenWidth] = useState<number>(2.4);
   const [eraserWidth, setEraserWidth] = useState<number>(26);
@@ -248,14 +249,24 @@ function Workspace() {
     return () => subscription.remove();
   }, [blocked, dismissOnWriteStart]);
 
+  const pendingHint = useRef<number | null>(null);
+  const lastDisplay = useRef(0);
+  const cancelPending = useCallback(() => {
+    if (pendingHint.current !== null) cancelAnimationFrame(pendingHint.current);
+    pendingHint.current = null;
+  }, []);
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', cancelPending);
+    return () => { cancelPending(); sub.remove(); };
+  }, [cancelPending, blocked, question, notebook.index]);
+
   // 开始落笔书写时立即收起当前提示卡，避免遮挡笔迹
   const onStrokeStart = useCallback(
     (activeTool: InkTool) => {
-      if (activeTool === 'pen') {
-        dismissOnWriteStart();
-      }
+      cancelPending();
+      dismissOnWriteStart();
     },
-    [dismissOnWriteStart],
+    [cancelPending, dismissOnWriteStart],
   );
 
   const onScribbleErase = useCallback(
@@ -317,16 +328,22 @@ function Workspace() {
   // 3. 诊断采样驱动端侧连续状态机微分更新、自适应traj采样与隐式反馈闭环
   const onDiagnostics = useCallback(
     (data: Diagnostics) => {
-      setDiagnostics(data);
       const engine = engineRef.current;
       if (blocked || AppState.currentState !== 'active') return;
       const tick = engine.processDiagnosticsTick(data, thresholds);
-      setCognitiveTick(tick);
-
-      if (tick.cognitiveStallEvent) {
-        if (trigger(tick.cognitiveStallEvent, undefined, tick.suggestedHintLevel)) {
-          recordEvent(tick.cognitiveStallEvent);
-        }
+      const event = tick.cognitiveStallEvent;
+      if (event) {
+        cancelPending();
+        pendingHint.current = requestAnimationFrame(() => {
+          pendingHint.current = null;
+          if (AppState.currentState === 'active' && trigger(event, undefined, tick.suggestedHintLevel)) {
+            recordEvent(event);
+          }
+        });
+      } else if (!focusMode && Date.now() - lastDisplay.current >= 350) {
+        lastDisplay.current = Date.now();
+        setDiagnostics(data);
+        setCognitiveTick(tick);
       }
 
       if (tick.settledFeedback) {
@@ -334,11 +351,12 @@ function Workspace() {
         syncAnnotationCounter();
       }
     },
-    [thresholds, blocked, trigger, recordEvent, onFeedbackPersist, syncAnnotationCounter],
+    [thresholds, blocked, focusMode, cancelPending, trigger, recordEvent, onFeedbackPersist, syncAnnotationCounter],
   );
 
   const handleCompanionAnnotate = useCallback(
     (action: 'DEEP_THINKING_HOLD' | 'STUCK_CONCEPT_GAP' | 'STUCK_CALCULATION') => {
+      cancelPending();
       const outcome = engineRef.current.recordCompanionAnnotation(action);
       syncAnnotationCounter();
       onFeedbackPersist();
@@ -351,8 +369,20 @@ function Workspace() {
         trigger(outcome.triggerEvent, outcome.preferredStyle, engineRef.current.getSuggestedHintLevel(), true);
       }
     },
-    [syncAnnotationCounter, onFeedbackPersist, recordEvent, trigger, dismissOnWriteStart],
+    [syncAnnotationCounter, onFeedbackPersist, recordEvent, trigger, dismissOnWriteStart, cancelPending],
   );
+
+  const handleNavigation = useCallback((scale: number) => {
+    cancelPending();
+    dismissOnWriteStart();
+    markDraft();
+    engineRef.current.pauseInterventions();
+    showTransientToast('画布 ' + Math.round(scale * 100) + '% · 点「复位」回到原处');
+  }, [cancelPending, dismissOnWriteStart, markDraft, showTransientToast]);
+  const handleHistory = useCallback((next: CanvasHistory) => {
+    setHistory(prev => prev.canUndo === next.canUndo && prev.canRedo === next.canRedo ? prev : next);
+    markDraft();
+  }, [markDraft]);
 
   async function exportInk() {
     if (fileOperation.current || !canvas.current) return;
@@ -434,7 +464,7 @@ function Workspace() {
   return (
     <SafeAreaView style={styles.sheet}>
       <StatusBar hidden />
-      <View style={styles.topbar}>
+      {!focusMode && <View style={styles.topbar}>
         <Text accessibilityRole="header" numberOfLines={1} style={styles.title}>
           笔迹脉搏
         </Text>
@@ -473,7 +503,7 @@ function Workspace() {
             {latexToReadableMath(question)}
           </Text>
         )}
-      </View>
+      </View>}
       <View
         style={styles.paper}
         onLayout={(e) => {
@@ -496,22 +526,15 @@ function Workspace() {
           thresholds={thresholds}
           onStall={onStall}
           penOnly={notebook.penOnly}
-          onNavigate={(scale) => {
-            markDraft();
-            engineRef.current.pauseInterventions();
-            showTransientToast('画布 ' + Math.round(scale * 100) + '% · 点「复位」回到原处');
-          }}
+          onNavigate={handleNavigation}
           onDiagnostics={onDiagnostics}
           onStrokeStart={onStrokeStart}
           onStrokeComplete={onStrokeComplete}
           onStrokeUndo={onStrokeUndo}
           onScribbleErase={onScribbleErase}
-          onHistory={next => {
-            setHistory(next);
-            markDraft();
-          }}
+          onHistory={handleHistory}
         />
-        <DiagnosticsPanel
+        {!focusMode && <DiagnosticsPanel
           data={diagnostics}
           thresholds={thresholds}
           onChange={setThresholds}
@@ -529,7 +552,7 @@ function Workspace() {
             setCompanionMode(engineRef.current.getCompanionMode());
             onFeedbackPersist();
           }}
-        />
+        />}
         <AnnotationCapsule
           onAnnotate={handleCompanionAnnotate}
           totalAnnotations={totalAnnotations}
@@ -558,7 +581,12 @@ function Workspace() {
         )}
       </View>
       <View style={styles.notebook}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pageRow}>
+        <ActionButton label={focusMode ? '退出全屏' : '全屏写'} selected={focusMode}
+          onPress={() => setFocusMode(v => !v)} />
+        <ActionButton label="＋ 空白页" disabled={blocked} onPress={() => void notebook.turn('add')} />
+        <ScrollView horizontal showsHorizontalScrollIndicator contentContainerStyle={styles.pageRow}>
+          <ActionButton label="↓ 扩纸" onPress={() => canvas.current?.scrollPaper(paperSize.height * 0.8)} />
+          <ActionButton label="↑ 上移" onPress={() => canvas.current?.scrollPaper(-paperSize.height * 0.8)} />
           <ActionButton label="‹" accessibilityLabel="上一页" disabled={blocked || notebook.index === 0}
             onPress={() => void notebook.turn(notebook.index - 1)} />
           <Text style={styles.pageLabel}>第 {notebook.index + 1} / {notebook.count} 页</Text>
@@ -566,7 +594,7 @@ function Workspace() {
             onPress={() => void notebook.turn(notebook.index + 1)} />
           {(question || questionImageUri) ? <ActionButton label="续写本题" disabled={blocked}
             onPress={() => void notebook.turn('continue')} /> : null}
-          <ActionButton label="＋ 新页" disabled={blocked} onPress={() => void notebook.turn('add')} />
+
           <ActionButton label="仅手写笔" selected={notebook.penOnly} disabled={blocked}
             onPress={() => {
               notebook.togglePen();
@@ -577,7 +605,12 @@ function Workspace() {
           {notebook.count > 1 && <ActionButton label="删除本页" disabled={blocked} onPress={() => setRemoving(true)} />}
         </ScrollView>
       </View>
-      <View style={styles.toolbar}>
+      {focusMode ? <View style={styles.tools}>
+        <ActionButton label="笔" selected={tool==='pen'} onPress={()=>setTool('pen')} />
+        <ActionButton label="橡皮" selected={tool==='eraser'} onPress={()=>setTool('eraser')} />
+        <ActionButton label="撤销" disabled={!history.canUndo} onPress={()=>void canvas.current?.undo()} />
+        <ActionButton label="复位" onPress={()=>{canvas.current?.resetView();markDraft()}} />
+      </View> : <View style={styles.toolbar}>
         <View style={styles.tools}>
           <ActionButton label="笔" selected={tool === 'pen'} onPress={() => setTool('pen')} />
           <ActionButton label="橡皮" selected={tool === 'eraser'} onPress={() => setTool('eraser')} />
@@ -708,7 +741,7 @@ function Workspace() {
           disabled={saving}
           onPress={exportInk}
         />
-      </View>
+      </View>}
       {view === 'question' && (
         <QuestionEditor
           question={question}
@@ -817,7 +850,7 @@ function Workspace() {
 }
 
 const styles = StyleSheet.create({
-  notebook: { backgroundColor: '#f3f7f5', borderTopWidth: StyleSheet.hairlineWidth, borderColor: '#ccd8d2' },
+  notebook: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#f3f7f5', borderTopWidth: StyleSheet.hairlineWidth, borderColor: '#ccd8d2' },
   pageRow: { alignItems: 'center', paddingHorizontal: 6, gap: 3 },
   pageLabel: { fontSize: 14, fontWeight: '600', color: '#23463d' },
   loading: { ...StyleSheet.absoluteFill, zIndex: 100, alignItems: 'center', justifyContent: 'center', backgroundColor: '#f5faf8' },
