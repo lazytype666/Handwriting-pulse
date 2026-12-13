@@ -42,6 +42,7 @@ export const HintCard = memo(function HintCard({
         <Text style={styles.source}>{sourceLabel}</Text>
       </View>
       <ScrollView style={styles.scroll} contentContainerStyle={styles.copy}>
+        {current.reason && <Text style={styles.source}>提示原因 · {current.reason}</Text>}
         <View accessibilityLiveRegion="polite">
           <MathRichText
             text={

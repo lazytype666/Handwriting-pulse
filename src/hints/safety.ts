@@ -108,12 +108,14 @@ export function filterSafeHintText(raw: unknown, sealedFinalAnswer?: string): st
     return null;
   }
 
-  // 防泄漏：如果封存了具体最终答案串，拦截包含完整答案结论的提示（排除单个字符 "0"/"1" 误杀）
+  // 单字符答案也检查结论语境，避免把步骤编号当作结论。
   const sealed = sealedFinalAnswer?.replace(/^\$+|\$+$/g, '').trim();
-  if (sealed && sealed.length >= 2) {
-    const escaped = sealed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const exactPhraseRe = new RegExp(`(?:=|为|是|等于)\\s*${escaped}(?:$|[^0-9a-zA-Z])`, 'i');
-    if (exactPhraseRe.test(text) || (sealed.length >= 5 && text.includes(sealed))) {
+  if (sealed) {
+    const answer = sealed.replace(/[\s$]/g, '').replace(/＝/g, '=');
+    const escaped = answer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const exactPhraseRe = new RegExp(`(?:=|＝|为|是|等于|得到|可得|得)\\s*${escaped}(?:$|[^0-9a-zA-Z])`, 'i');
+    const normalized = text.replace(/[\s$]/g, '').replace(/＝/g, '=');
+    if (exactPhraseRe.test(text) || exactPhraseRe.test(normalized) || ((answer.includes('=') || answer.length >= 5) && normalized.includes(answer))) {
       return null;
     }
   }

@@ -143,14 +143,14 @@ export class EdgeHintModelAdapter implements IEdgeHintModelAdapter {
       ? `（结合你刚写出的 $${recognizedLatex.trim().slice(0, 36)}$）`
       : '';
 
-    if (solutionEntry && solutionEntry.steps.length > 0) {
+    if (solutionEntry && solutionEntry.steps.length > 0 && matchedStepIndex !== undefined && matchedStepIndex >= 0) {
       const idx =
         matchedStepIndex !== undefined && matchedStepIndex >= 0
           ? Math.min(matchedStepIndex, solutionEntry.steps.length - 1)
           : 0;
       const step = solutionEntry.steps[idx];
       const nextStep = solutionEntry.steps[idx + 1];
-      const missingToks = (step?.expectedTokens ?? [])
+      const missingToks = (recognizedLatex ? step?.expectedTokens ?? [] : [])
         .filter((t) => t.trim() && !(recognizedLatex ?? '').includes(t.trim()))
         .slice(0, 3);
       const missingText =

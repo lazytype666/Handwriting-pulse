@@ -1,5 +1,5 @@
 import { Component, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, StatusBar, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { AppState, Pressable, ScrollView, StatusBar, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -148,9 +148,16 @@ function Workspace() {
   const [paperSize, setPaperSize] = useState({ width: width, height: Math.max(300, height - 110) });
   const [canvasToast, setCanvasToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const prewarmVersion = useRef(0);
   const [prewarmState, setPrewarmState] = useState<'idle' | 'prewarming' | 'ready' | 'offline'>('idle');
   const [view, setView] = useState<'question' | 'history' | 'coach' | 'settings' | null>(null);
   const [events, setEvents] = useState<StallEvent[]>([]);
+  const sessionEvents = useRef<StallEvent[]>([]);
+
+  const recordEvent = useCallback((event: StallEvent) => {
+    sessionEvents.current = [...sessionEvents.current, event];
+    setEvents(sessionEvents.current);
+  }, []);
 
   const showTransientToast = useCallback((msg: string) => {
     clearTimeout(toastTimerRef.current);
@@ -197,13 +204,22 @@ function Workspace() {
     onFeedbackPersist,
   );
 
-  const onStall = useCallback(
-    (event: StallEvent) => {
-      setEvents((previous) => [...previous, event]);
-      trigger(event, undefined, engineRef.current.getSuggestedHintLevel(), false);
-    },
-    [trigger],
-  );
+  const onStall = useCallback((event: StallEvent) => {
+    engineRef.current.suggestIntervention(event);
+  }, []);
+
+  const blocked = Boolean(view || result || confirmingClear || saving);
+  useEffect(() => {
+    const pause = () => {
+      engineRef.current.pauseInterventions();
+      dismissOnWriteStart();
+    };
+    if (blocked) pause();
+    const subscription = AppState.addEventListener('change', state => {
+      if (state !== 'active') pause();
+    });
+    return () => subscription.remove();
+  }, [blocked, dismissOnWriteStart]);
 
   // 开始落笔书写时立即收起当前提示卡，避免遮挡笔迹
   const onStrokeStart = useCallback(
@@ -276,11 +292,14 @@ function Workspace() {
     (data: Diagnostics) => {
       setDiagnostics(data);
       const engine = engineRef.current;
+      if (blocked || AppState.currentState !== 'active') return;
       const tick = engine.processDiagnosticsTick(data, thresholds);
       setCognitiveTick(tick);
 
       if (tick.cognitiveStallEvent) {
-        onStall(tick.cognitiveStallEvent);
+        if (trigger(tick.cognitiveStallEvent, undefined, tick.suggestedHintLevel)) {
+          recordEvent(tick.cognitiveStallEvent);
+        }
       }
 
       if (tick.settledFeedback) {
@@ -288,7 +307,7 @@ function Workspace() {
         syncAnnotationCounter();
       }
     },
-    [thresholds, onStall, onFeedbackPersist, syncAnnotationCounter],
+    [thresholds, blocked, trigger, recordEvent, onFeedbackPersist, syncAnnotationCounter],
   );
 
   const handleCompanionAnnotate = useCallback(
@@ -296,13 +315,16 @@ function Workspace() {
       const outcome = engineRef.current.recordCompanionAnnotation(action);
       syncAnnotationCounter();
       onFeedbackPersist();
+      if (action === 'DEEP_THINKING_HOLD') dismissOnWriteStart();
       if (outcome.triggerEvent) {
-        setEvents((previous) => [...previous, outcome.triggerEvent!]);
+        outcome.triggerEvent.reason = '主动求助';
+        outcome.triggerEvent.origin = 'manual';
+        recordEvent(outcome.triggerEvent);
         // 用户主动点“我卡住了”，强制立刻展示对应当前书写情况的提示
         trigger(outcome.triggerEvent, outcome.preferredStyle, engineRef.current.getSuggestedHintLevel(), true);
       }
     },
-    [syncAnnotationCounter, onFeedbackPersist, trigger],
+    [syncAnnotationCounter, onFeedbackPersist, recordEvent, trigger, dismissOnWriteStart],
   );
 
   async function exportInk() {
@@ -313,7 +335,13 @@ function Workspace() {
       const { strokes, stallEvents } = await canvas.current.snapshot();
       await engineRef.current.finalizeCurrentSession();
       const summary = engineRef.current.getSummary();
-      const receipt = await saveSnapshot(strokes, stallEvents, {
+      // 画布快照可能比 UI 回调先到，合并两处事件以保留完整历史。
+      const eventsByKey = new Map<string, StallEvent>();
+      for (const event of [...stallEvents, ...sessionEvents.current]) {
+        eventsByKey.set(`${event.type}:${event.id}:${event.startedAt}`, event);
+      }
+      const exportedEvents = [...eventsByKey.values()].sort((a, b) => a.startedAt - b.startedAt);
+      const receipt = await saveSnapshot(strokes, exportedEvents, {
         problemId: summary.problemId,
         problemText: question,
         annotations: summary.annotations,
@@ -628,8 +656,9 @@ function Workspace() {
           onOpenSettings={() => setView('settings')}
           onClose={() => setView(null)}
           onSave={(value, nextImageUri) => {
+            const version = ++prewarmVersion.current;
             if (value !== question) {
-              dismiss();
+              dismissOnWriteStart();
               if (question.trim()) {
                 void engineRef.current.finalizeCurrentSession();
               }
@@ -646,6 +675,7 @@ function Workspace() {
             }
             setPrewarmState('prewarming');
             void engineRef.current.updateProblemText(value).then((cachedOk) => {
+              if (version !== prewarmVersion.current) return;
               setPrewarmState(cachedOk ? 'ready' : 'offline');
             });
           }}
@@ -671,7 +701,9 @@ function Workspace() {
           onSaved={() => {
             if (question.trim() && prewarmState === 'offline') {
               setPrewarmState('prewarming');
+              const version = ++prewarmVersion.current;
               void engineRef.current.updateProblemText(question).then((cachedOk) => {
+                if (version !== prewarmVersion.current) return;
                 setPrewarmState(cachedOk ? 'ready' : 'offline');
               });
             }
@@ -686,7 +718,7 @@ function Workspace() {
           destructive
           onConfirm={() => {
             setConfirmingClear(false);
-            dismiss();
+            dismissOnWriteStart();
             void canvas.current?.clear();
             engineRef.current.resetSessionTracking();
             setCognitiveTick(null);

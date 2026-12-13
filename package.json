@@ -14,6 +14,7 @@
     "start:dev": "expo start --dev-client",
     "android:dev": "expo start --dev-client --android",
     "prebuild:android": "expo prebuild --platform android --clean --no-install",
+    "test:interventions": "node scripts/replay-interventions.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

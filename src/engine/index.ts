@@ -1,3 +1,4 @@
+import { InterventionGate } from '../stalls/intervention';
 import type { Diagnostics, Stroke } from '../capture';
 import type { HintLevel } from '../hints/safety';
 import type { StallEvent, StallType, Thresholds } from '../stalls';
@@ -228,6 +229,20 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
   private customEdgeAdapter: IEdgeHintModelAdapter | null = null;
   private problemId = '';
   private problemText = '';
+  private readonly gate = new InterventionGate();
+  private syntaxVersion = 0;
+  private problemVersion = 0;
+
+  public suggestIntervention(event: StallEvent) {
+    this.gate.suggest(event);
+  }
+
+  public pauseInterventions() {
+    this.gate.resetWindow();
+    this.pendingObs = null;
+    this.stateTriggerStartedAt = null;
+  }
+
   private activeStrokes: Stroke[] = [];
   private latestSyntax: EncodedExpressionResult | null = null;
   private strokeSemCache = new Map<number, Float32Array>();
@@ -305,6 +320,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
   }
 
   public resetPersonalization(): void {
+    this.gate.resetPersonalization();
     this.cognition.resetFingerprint();
     this.policy.reset();
     this.pendingObs = null;
@@ -312,6 +328,9 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
   }
 
   public resetSessionTracking(): void {
+    this.pauseInterventions();
+    this.syntaxVersion++;
+    this.lastCognitiveStallAt = -Infinity;
     this.activeStrokes = [];
     this.latestSyntax = null;
     this.strokeSemCache.clear();
@@ -409,6 +428,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
   }
 
   public getSyntaxContextForHint(): {
+    recentInk?: string;
     recognizedLatex?: string;
     matchedStepIndex?: number;
     totalSteps?: number;
@@ -427,9 +447,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     const matchedIdx =
       this.latestSyntax && this.latestSyntax.matchedStepIndex >= 0
         ? this.latestSyntax.matchedStepIndex
-        : steps.length > 0
-          ? 0
-          : -1;
+        : -1;
     const clampedIdx =
       matchedIdx >= 0 && steps.length > 0 ? Math.min(matchedIdx, steps.length - 1) : -1;
     const curStep = clampedIdx >= 0 ? steps[clampedIdx] : undefined;
@@ -437,7 +455,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     const recognized = this.latestSyntax?.recognizedLatex?.trim() || '';
 
     let missingExpectedTokens: string[] | undefined;
-    if (curStep?.expectedTokens?.length) {
+    if (recognized && curStep?.expectedTokens?.length) {
       const missing = curStep.expectedTokens
         .filter((tok) => tok.trim() && !recognized.includes(tok.trim()))
         .slice(0, 4);
@@ -453,6 +471,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
       ...(this.latestSyntax ? { stepProgress: this.latestSyntax.stepProgress } : {}),
       ...(this.latestSyntax ? { anchorGap: this.latestSyntax.anchorGap } : {}),
       strokeCount: penStrokeCount,
+      recentInk: this.gate.summary(Date.now()),
       ...(curStep?.goalDescription ? { currentStepGoal: curStep.goalDescription } : {}),
       ...(nextStep?.goalDescription ? { nextStepGoal: nextStep.goalDescription } : {}),
       ...(clampedIdx >= 0
@@ -520,7 +539,14 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
   }
 
   public async updateProblemText(problemText: string): Promise<boolean> {
+    const version = ++this.problemVersion;
+    if (problemText !== this.problemText) {
+      this.pauseInterventions();
+      this.syntaxVersion++;
+      this.latestSyntax = null;
+    }
     const ingested = await this.problemIngestor.ingestFromText(problemText);
+    if (version !== this.problemVersion) return false;
     this.problemId = ingested.problemId;
     this.problemText = ingested.problemText;
     this.lastPitfallTaggedKey = '';
@@ -533,6 +559,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     }
 
     const entry = await this.solutionCache.prewarm(ingested.problemText);
+    if (version !== this.problemVersion) return false;
     if (entry) {
       void this.storage.saveSolutionCache(this.solutionCache.exportAllEntries());
     }
@@ -551,26 +578,28 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
   }
 
   public async onStrokeComplete(stroke: Stroke): Promise<void> {
+    this.gate.observe(stroke);
     this.activeStrokes.push(stroke);
     if (stroke.tool === 'eraser') {
       this.annotationTracker.recordEraseOrUndo(stroke, 'eraser_event');
       this.telemetryAggregator.recordCorrection('erase');
     }
-    await this.recomputeSyntaxAlignment();
+    if (!(await this.recomputeSyntaxAlignment())) return;
     this.rebuildStepWindowAndInferNeural(stroke.id, this.latestSyntax?.alignmentScore ?? 0);
   }
 
   public async onStrokeUndo(stroke: Stroke): Promise<void> {
     const idx = this.activeStrokes.findIndex(s => s.id === stroke.id);
     if (idx >= 0) {
+      this.gate.observe(stroke, true);
       this.activeStrokes.splice(idx, 1);
     } else {
-      this.activeStrokes.pop();
+      return;
     }
     this.strokeSemCache.delete(stroke.id);
     this.annotationTracker.recordEraseOrUndo(stroke, 'undo_event');
     this.telemetryAggregator.recordCorrection('undo');
-    await this.recomputeSyntaxAlignment();
+    if (!(await this.recomputeSyntaxAlignment())) return;
     this.rebuildStepWindowAndInferNeural(-1, this.latestSyntax?.alignmentScore ?? 0);
   }
 
@@ -735,10 +764,12 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     this.cognition.applyNeuralCognitiveOutput(neuralOut, eventTime);
   }
 
-  private async recomputeSyntaxAlignment(): Promise<void> {
+  private async recomputeSyntaxAlignment(): Promise<boolean> {
     const now = Date.now();
     const entry = this.solutionCache.getEntry(this.problemText);
+    const version = ++this.syntaxVersion;
     const encoded = await this.syntaxEncoder.encodeWithSolution(this.activeStrokes, entry);
+    if (version !== this.syntaxVersion) return false;
     this.latestSyntax = encoded;
     this.cognition.setSyntaxObservation(
       {
@@ -771,6 +802,7 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
         now,
       );
     }
+    return true;
   }
 
   public recordCompanionAnnotation(
@@ -924,6 +956,10 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
       this.stateTriggerStartedAt = null;
     }
 
+    if (cognitiveStallEvent) this.gate.suggest(cognitiveStallEvent);
+    cognitiveStallEvent = nowMs < this.thinkingHoldUntil ? null : this.gate.decide(
+      diagnostics, thresholds, cognitiveState, this.cognition.getFingerprint(), this.getCompanionMode(), nowMs,
+    );
     this.telemetryAggregator.onTick(cognitiveState, diagnostics, cognitiveStallEvent, nowMs);
 
     return {
@@ -1036,15 +1072,6 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     if (!adapter) return null;
     try {
       const text = await adapter.generateHint(params);
-      if (text) {
-        this.solutionCache.storeHint(
-          params.question,
-          params.level,
-          params.style,
-          text,
-          'edge_offline',
-        );
-      }
       return text || null;
     } catch {
       return null;
@@ -1087,8 +1114,9 @@ export class HandwritingPulseEngine implements IHandwritingPulseEngine {
     action: 'request_more' | 'dismiss' | 'thinking',
     nowMs = Date.now(),
   ): FeedbackLogEntry | null {
+    this.gate.feedback(action, nowMs);
     const obs = this.pendingObs;
-    if (!obs) return null;
+    if (!obs || obs.settled) return null;
 
     if (action === 'request_more') {
       obs.settled = true;

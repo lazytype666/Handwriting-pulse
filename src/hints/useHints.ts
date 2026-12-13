@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getEffectiveLlmConfig } from '../config/apiConfig';
 import type { HandwritingPulseEngine, HintStyle } from '../engine';
+import { filterSafeHintText } from './safety';
 import { getHint, type HintLevel, type HintRequest } from './service';
 
-type TriggerEvent = Pick<HintRequest, 'type' | 'durationMs'>;
+type TriggerEvent = Pick<HintRequest, 'type' | 'durationMs' | 'reason'>;
 
 export interface CurrentHint {
   level: HintLevel;
@@ -11,6 +12,7 @@ export interface CurrentHint {
   source: 'loading' | 'online' | 'offline' | 'cache';
   style?: HintStyle;
   text: string;
+  reason?: string;
   stepTag?: string;
   upgrading?: boolean;
 }
@@ -34,6 +36,11 @@ export function useHints(
   );
 
   const updateCurrent = useCallback((next: CurrentHint | null) => {
+    const request = active.current?.request;
+    if (next && request) {
+      const safe = filterSafeHintText(next.text, request.sealedFinalAnswer);
+      next = { ...next, reason: request.reason, text: safe ?? '先对照题干，检查刚才这一步用了哪些条件？' };
+    }
     currentRef.current = next;
     setCurrent(next);
   }, []);
@@ -66,7 +73,7 @@ export function useHints(
 
   /** 用户重新落笔书写时自动收起提示框：不算负反馈，保留隐式正向恢复观测 */
   const dismissOnWriteStart = useCallback(() => {
-    if (!currentRef.current) return;
+    if (!currentRef.current && !active.current) return;
     clear();
     lastDismissAtRef.current = Date.now();
     updateCurrent(null);
@@ -87,7 +94,10 @@ export function useHints(
       const controller = new AbortController();
       const style = engine ? engine.selectStyleForStall(request.type, request.style) : request.style;
       const syntaxCtx = engine?.getSyntaxContextForHint() ?? {};
-      const enriched: HintRequest = { ...request, ...syntaxCtx, style };
+      const enriched: HintRequest = {
+        question: request.question, level: request.level, type: request.type,
+        durationMs: request.durationMs, reason: request.reason, ...syntaxCtx, style,
+      };
       active.current = { request: enriched, controller };
       const { type, level } = enriched;
 
@@ -106,13 +116,14 @@ export function useHints(
         }, SAFETY_AUTO_HIDE_MS);
       };
 
-      const stepCacheKey = [
-        enriched.question.trim().slice(0, 64),
+      const stepCacheKey = JSON.stringify([
+        enriched.question.trim(), type, enriched.reason, enriched.pitfallWarning, enriched.currentStepGoal,
         enriched.matchedStepIndex ?? -1,
-        (enriched.recognizedLatex ?? '').slice(0, 24),
+        enriched.recognizedLatex, enriched.strokeCount, enriched.recentInk, enriched.missingExpectedTokens,
         level,
         style ?? 'default',
-      ].join('|');
+      ]);
+      if (stepHintCacheRef.current.size >= 64) stepHintCacheRef.current.clear();
 
       // 1. 命中当前笔迹与步骤对应的精准缓存 -> 零闪烁秒出
       const memoHit = stepHintCacheRef.current.get(stepCacheKey);
@@ -211,8 +222,6 @@ export function useHints(
           if (edgeText) {
             finalResult = { source: 'offline', style, text: edgeText };
           }
-        } else if (finalResult.source === 'online' && engine && style && enriched.question.trim()) {
-          engine.cacheOnlineHint(enriched.question, level, style, finalResult.text);
         }
 
         stepHintCacheRef.current.set(stepCacheKey, {
@@ -228,17 +237,18 @@ export function useHints(
 
   const trigger = useCallback(
     (
-      { type, durationMs }: TriggerEvent,
+      { type, durationMs, reason }: TriggerEvent,
       preferredStyle?: HintStyle,
       initialLevel: HintLevel = 1,
       force = false,
     ) => {
       // 防闪烁硬锁：非用户主动点击时，若当前已有提示卡展示或刚收起不足 12 秒，直接忽略重复触发
       if (!force) {
-        if (currentRef.current !== null) return;
-        if (Date.now() - lastDismissAtRef.current < AUTO_RETRIGGER_COOLDOWN_MS) return;
+        if (currentRef.current !== null || active.current) return false;
+        if (Date.now() - lastDismissAtRef.current < AUTO_RETRIGGER_COOLDOWN_MS) return false;
       }
-      show({ question, type, durationMs, level: initialLevel, style: preferredStyle }, false);
+      show({ question, type, durationMs, reason, level: initialLevel, style: preferredStyle }, false);
+      return true;
     },
     [question, show],
   );
