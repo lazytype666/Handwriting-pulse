@@ -1,0 +1,53 @@
+// PenPulse: start a separate stylus stream even when a palm touched first.
+  private var penId = -1
+  private var penStart = 0L
+  private var swallowingPalm = false
+
+  override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+    val action = ev.actionMasked
+    val index = ev.actionIndex
+    if (action == MotionEvent.ACTION_DOWN) {
+      penId = -1
+      swallowingPalm = false
+    }
+    if (action == MotionEvent.ACTION_CANCEL) {
+      penId = -1
+      swallowingPalm = false
+      return super.dispatchTouchEvent(ev)
+    }
+    val pressed = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+    if (penId < 0 && pressed && ev.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS) {
+      if (action == MotionEvent.ACTION_POINTER_DOWN && !swallowingPalm) {
+        val cancel = MotionEvent.obtain(ev)
+        cancel.action = MotionEvent.ACTION_CANCEL
+        try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+      }
+      penId = ev.getPointerId(index)
+      penStart = ev.eventTime
+      swallowingPalm = false
+    }
+    if (penId < 0) return swallowingPalm || super.dispatchTouchEvent(ev)
+    val pen = ev.findPointerIndex(penId)
+    if (pen < 0) return true
+    val up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
+    if ((up || pressed) && index != pen) return true
+    val singleAction = when {
+      pressed -> MotionEvent.ACTION_DOWN
+      up -> MotionEvent.ACTION_UP
+      else -> MotionEvent.ACTION_MOVE
+    }
+    if (up) {
+      penId = -1
+      swallowingPalm = ev.pointerCount > 1
+    }
+    // Preserve the original batched samples on the common pen-only path.
+    if (ev.pointerCount == 1 && ev.downTime == penStart) return super.dispatchTouchEvent(ev)
+    val props = MotionEvent.PointerProperties()
+    val coords = MotionEvent.PointerCoords()
+    ev.getPointerProperties(pen, props)
+    ev.getPointerCoords(pen, coords)
+    val isolated = MotionEvent.obtain(penStart, ev.eventTime, singleAction, 1,
+      arrayOf(props), arrayOf(coords), ev.metaState, ev.buttonState, ev.xPrecision,
+      ev.yPrecision, ev.deviceId, ev.edgeFlags, ev.source, ev.flags)
+    try { return super.dispatchTouchEvent(isolated) } finally { isolated.recycle() }
+  }

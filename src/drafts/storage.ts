@@ -38,6 +38,7 @@ function validPage(page: Page) {
 // Alternate slots: interruption of a write cannot destroy the previous complete revision.
 export class DraftStore {
   private revision = 0;
+  private encoded = new WeakMap<Page,string>();
   private uri(slot: number) {
     if (!FileSystem.documentDirectory) throw Error('本机存储不可用');
     return FileSystem.documentDirectory + 'penpulse-notebook-v1-' + slot + '.json';
@@ -77,7 +78,14 @@ export class DraftStore {
   }
   async save(book: Book) {
     const revision = this.revision + 1;
-    await FileSystem.writeAsStringAsync(this.uri(revision % 2), JSON.stringify({ revision, book }));
+    // The notebook replaces a page on edit. Reuse unchanged pages during autosave.
+    const pages = book.pages.map((page, i) => {
+      const raw = (i !== book.index && this.encoded.get(page)) || JSON.stringify(page);
+      this.encoded.set(page, raw);
+      return raw;
+    });
+    const json = '{"revision":'+revision+',"book":{"index":'+book.index+',"penOnly":'+book.penOnly+',"pages":['+pages.join(',')+']}}';
+    await FileSystem.writeAsStringAsync(this.uri(revision % 2), json);
     this.revision = revision;
   }
 }

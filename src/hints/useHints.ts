@@ -4,7 +4,7 @@ import type { HandwritingPulseEngine, HintStyle } from '../engine';
 import { filterSafeHintText } from './safety';
 import { getHint, type HintLevel, type HintRequest } from './service';
 
-type TriggerEvent = Pick<HintRequest, 'type' | 'durationMs' | 'reason'>;
+type TriggerEvent = Pick<HintRequest, 'type' | 'durationMs' | 'reason'> & {origin?: 'automatic'|'manual'|'candidate'};
 
 export interface CurrentHint {
   level: HintLevel;
@@ -15,6 +15,7 @@ export interface CurrentHint {
   reason?: string;
   stepTag?: string;
   upgrading?: boolean;
+  nudge?: boolean;
 }
 
 // 提示框在用户停笔思考时保持稳定不再 8 秒反复闪烁；用户一开始书写即自动消失，仅保底 60 秒自动收起
@@ -237,7 +238,7 @@ export function useHints(
 
   const trigger = useCallback(
     (
-      { type, durationMs, reason }: TriggerEvent,
+      { type, durationMs, reason, origin }: TriggerEvent,
       preferredStyle?: HintStyle,
       initialLevel: HintLevel = 1,
       force = false,
@@ -247,22 +248,33 @@ export function useHints(
         if (currentRef.current !== null || active.current) return false;
         if (Date.now() - lastDismissAtRef.current < AUTO_RETRIGGER_COOLDOWN_MS) return false;
       }
+      if (!force && origin === 'automatic') {
+        // Keep the interruption small. Compute the full context only on explicit expansion.
+        const state = engine?.getCognitiveState();
+        const step = state && state.matchedStepIndex >= 0 ? '第 ' + (state.matchedStepIndex + 1) + ' 步' : undefined;
+        const request: HintRequest = {question, type, durationMs, reason, level:0};
+        active.current = {request, controller:new AbortController()};
+        updateCurrent({level:0,type,source:'offline',nudge:true,stepTag:step,
+          text: step ? '要一起核对' + step + '吗？' : '需要一点提示吗？'});
+        timer.current = setTimeout(dismissOnWriteStart, SAFETY_AUTO_HIDE_MS);
+        return true;
+      }
       show({ question, type, durationMs, reason, level: initialLevel, style: preferredStyle }, false);
       return true;
     },
-    [question, show],
+    [question, show, engine, updateCurrent, dismissOnWriteStart],
   );
 
   const advance = useCallback(() => {
     const previous = active.current?.request;
     if (previous && previous.level < 3) {
-      if (engine) {
+      if (engine && !currentRef.current?.nudge) {
         const entry = engine.recordExplicitFeedback('request_more');
         if (entry) onFeedbackRecorded?.();
       }
       const nextLevel: HintLevel =
         previous.level === 0 ? 1 : previous.level === 1 ? 2 : 3;
-      show({ ...previous, level: nextLevel }, true);
+      show({ ...previous, level: nextLevel }, !currentRef.current?.nudge);
     }
   }, [engine, onFeedbackRecorded, show]);
 

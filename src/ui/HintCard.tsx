@@ -18,6 +18,17 @@ export const HintCard = memo(function HintCard({
   dismissWithThinking,
 }: Props) {
   if (!current) return null;
+  if (current.nudge) {
+    return <View style={styles.nudgeRow}>
+      <View style={{flex:1}}>
+        <Text style={styles.title}>{current.text}</Text>
+        {!!current.reason && <Text numberOfLines={1} style={styles.source}>{current.reason}</Text>}
+      </View>
+      <ActionButton label="我在想" onPress={dismissWithThinking} />
+      <ActionButton label="提示" primary onPress={advance} />
+      <ActionButton label="×" accessibilityLabel="收起提示" onPress={dismiss} />
+    </View>;
+  }
   const styleTag = current.style ? ` · ${HINT_STYLE_LABELS[current.style]}` : '';
   const stepBadge = current.stepTag ? ` · ${current.stepTag}` : '';
   const sourceLabel = current.upgrading
@@ -77,6 +88,8 @@ export const HintCard = memo(function HintCard({
 });
 
 const styles = StyleSheet.create({
+  nudgeRow: {width:'100%',maxWidth:490, flexDirection:'row',alignItems:'center',paddingLeft:10,
+    paddingVertical:4,backgroundColor:'#f1f6f3',borderWidth:1,borderColor:'#b4c8bb',borderRadius:10},
   card: {
     alignSelf: 'center',
     width: '100%',

@@ -37,6 +37,7 @@ export type Paper = { strokes: Stroke[]; stallEvents: StallEvent[]; viewport: Vi
 export interface InkCanvasHandle {
   restore(page: Paper): Promise<void>;
   resetView(): void;
+  scrollPaper(distance: number): void;
   snapshot(completedOnly?: boolean): Promise<Paper>;
   undo(): Promise<void>;
   redo(): Promise<void>;
@@ -530,6 +531,16 @@ export const InkCanvas = memo(
             }
           });
         }),
+        scrollPaper: (distance: number) => {
+          scheduleOnUI(() => {
+            'worklet';
+            if (recorder.value.writer !== null || navigating.value || pending.value) return;
+            view.value = {...view.value, y: view.value.y - distance};
+            features.value = createFeatures();
+            recorder.value.recent = [];
+            scheduleOnRN(emitNavigation, view.value.scale);
+          });
+        },
         resetView: () => { view.value = { x: 0, y: 0, scale: 1 }; },
         snapshot: (completedOnly = false) =>
           new Promise<Paper>((resolve, reject) => {
